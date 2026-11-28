@@ -140,13 +140,11 @@ to that single-arm check. Dual-arm mapping/independence tests are in
 `tests/test_station_sim.py`.
 
 Bench 08 also packages the DH AG95 model. Select it explicitly with
-`--station diagonal-08 --end-effector dh-ag95 --collision-profile auto`.
+`--station diagonal-08 --end-effector dh-ag95`.
 `--list-models` lists installed choices; the existing `diagonal-07` and
 `diagonal-08` names still select TacCap. Python callers can use
-`StationSimulation("diagonal-08", end_effector="dh-ag95", collision_profile="auto")`.
+`StationSimulation("diagonal-08", end_effector="dh-ag95")`.
 The DH profile uses the flange as its offline TCP until a DH TCP is supplied.
-See [DH collision testing and fingertip replacement](docs/dh_ag95_collision.md)
-for the viewer command, scoped exclusions and regeneration checks.
 
 The automatic trace checks small streaming motion, an unreachable target, return
 to the original target, and a near-singular wrist seed. These are ideal kinematic
@@ -268,16 +266,13 @@ python third_party/libpyelite/scripts/import_assemblies.py /path/to/xense-descri
   --destination /tmp/elite-stations-new
 ```
 
-Visual and collision models must be distinguished. The current assembly has 22 collision
-objects (~334800 triangles) on arms/tools, while the table/stand currently have no collision
-geometry. Future distance constraints should use conservative simplified link/finger
-shapes and explicit table/stand shapes in the same assembly frames, with the source mesh
-as an offline reference. Collision avoidance and acceleration/jerk limiting are not added
-by this asset/configuration update. IK damping remains 0.001.
+Visual and collision models are separate. Collision geometry, distance queries and
+the safety guard live in `xense-roboguard` (`third_party/xense-roboguard`), which
+consumes the same assembly URDF plus a `collision.json` supplied by the asset
+layer. This package ships kinematics and control only: IK damping remains 0.001,
+and it adds no distance constraints.
 
-### 可配置运动限制与碰撞仿真
+### 可配置运动限制
 
-新增关节速度/加速度/jerk、突变阈值、反馈故障和接触力检查接口，以及独立 JSON
-几何配置的双臂碰撞仿真。启动命令、参数、模型更新流程和适用范围见
-[安全仿真说明](docs/safety_simulation.md)。示例参数在 `examples/sim_safety.json`，
-只用于仿真调参；碰撞 QP 尚未接入真机双臂实时线程。
+新增关节速度/加速度/jerk、突变阈值、反馈故障和接触力检查接口。示例参数在
+`examples/sim_safety.json`，只用于仿真调参。
