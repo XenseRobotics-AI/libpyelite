@@ -6,6 +6,10 @@ import json
 from pathlib import Path
 
 import numpy as np
+# Load Pinocchio's cmeel shared libraries before the extension, so it resolves
+# them wherever this package is installed (conda env, venv, or a wheel copied
+# elsewhere). The extension's RPATH alone only works next to cmeel.prefix.
+import pinocchio  # noqa: F401
 
 from . import _native
 from ._native import (

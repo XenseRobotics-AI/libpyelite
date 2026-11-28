@@ -391,7 +391,7 @@ class Simulation:
             self._target_dirty = True
 
     def set_joint_target(self, q):
-        """Joint-space goal, planned under the same limits and collision gate (not a reset)."""
+        """Joint-space goal, planned under the same limits as Cartesian targets (not a reset)."""
         q = np.asarray(q, dtype=float).reshape(6)
         if not np.isfinite(q).all() or np.any(q < self.model.lower_limits) or np.any(q > self.model.upper_limits):
             raise ValueError("Joint target outside CS66 limits")
@@ -478,7 +478,7 @@ class StationSimulation:
     )
     left_joint_names = right_joint_names = joint_names
 
-    def __init__(self, station=None, initial_q=None, tool=None, settings=None, collision_profile=None, *, end_effector=None):
+    def __init__(self, station=None, initial_q=None, tool=None, settings=None, *, end_effector=None):
         import pinocchio as pin
 
         requested = (settings or {}).get("native_assembly")
@@ -508,25 +508,8 @@ class StationSimulation:
         self.joint_limits = np.concatenate(
             [np.column_stack((arm.model.lower_limits, arm.model.upper_limits)) for arm in self.arms.values()]
         )
-        self.collision = None
-        self.guard = None
-        self.collision_error = None
-        self.last_collision = None
-        if collision_profile is not None:
-            from .collision import StationLayer
-
-            # Built exactly as the hardware adapter builds it: the same native
-            # StationGuard the StationCoordinator runs on the robot.
-            layer = StationLayer(self.assembly, collision_profile, [arm.tool for arm in self.arms.values()])
-            self.collision, self.guard = layer.collision, layer.guard
-            # Keep the sender gate: hardware also validates the approved sample's
-            # velocity and configuration stopping envelope before writing it.
         if initial_q is not None:
             self.reset(initial_q)
-        if self.collision:
-            self.last_collision = self.collision.check(self.viewer_q())
-            if not self.last_collision.safe:
-                self.collision_error = f"Initial collision clearance invalid: {self.last_collision}"
 
         self.home_q = self.q.copy()
         self.home_q.setflags(write=False)
@@ -551,16 +534,9 @@ class StationSimulation:
             or np.any(candidate > self.joint_limits[:, 1])
         ):
             raise ValueError("Invalid reset joint configuration")
-        if self.collision:
-            result = self.collision.check(self.viewer_q(candidate))
-            if not result.safe:
-                raise ValueError(f"Reset rejected by collision check: {result}")
         for index, selected in enumerate(self.arms):
             if side in ("both", selected):
                 self.arms[selected].reset(candidate[index * 6 : (index + 1) * 6])
-        if self.guard:
-            self.guard.reset()
-        self.collision_error = None
 
     def viewer_q(self, arm_q=None):
         q = np.zeros(self.model.nq)
@@ -584,43 +560,7 @@ class StationSimulation:
         self.arms[side].set_joint_target(q)
 
     def step(self):
-        if self.collision_error:
-            raise RuntimeError(self.collision_error + "; reset explicitly to a checked safe configuration")
-        if not self.collision:
-            return {side: arm.step() for side, arm in self.arms.items()}
-        previous = self.q.copy()
-        left, right = self.arms["left"], self.arms["right"]
-        try:
-            for arm in self.arms.values():
-                arm.submit()
-            result = self.guard.tick(left.planner, right.planner, left.q, right.q, left.time)
-            samples = {}
-            for index, (side, arm) in enumerate(self.arms.items()):
-                q = result.q[index]
-                if arm.sender:
-                    status = arm.planner.status()
-                    q = arm.sender.gate(q, status.joint_velocity, status.joint_acceleration, True)
-                    if not np.array_equal(q, result.q[index]):
-                        raise RuntimeError("Sender changed a station-approved sample")
-                arm.q = np.asarray(q)
-                arm.pending = False
-                arm.time += arm.config.period
-                sample = arm.sample(previous[index * 6 : (index + 1) * 6])
-                sample["collision_constraints"] = result.constraints
-                sample["collision_distance_m"] = result.clearance.minimum_distance
-                sample["collision_limited"] = bool(result.limited[index])
-                sample["collision_hold"] = bool(result.held[index])
-                samples[side] = sample
-            self.last_collision = self.collision.result(result.clearance)
-            return samples
-        except Exception as exc:
-            # Only inconsistent hard bounds or an already-violated clearance get here:
-            # halt and latch, never resume on the next timer tick (on hardware both
-            # arms stop with the error latched).
-            for index, arm in enumerate(self.arms.values()):
-                arm.reset(previous[index * 6 : (index + 1) * 6])
-            self.collision_error = str(exc)
-            raise
+        return {side: arm.step() for side, arm in self.arms.items()}
 
 
 class MeshcatRobotView:
@@ -645,51 +585,11 @@ class MeshcatRobotView:
             )
             self.viewer[f"targets/{side}/axes"].set_object(geometry.triad(scale=0.12))
             self.viewer[f"tcp/{side}"].set_object(geometry.triad(scale=0.08))
-        self.collision_nodes = []
-        self.collision_visible = False
-        if simulation.collision:
-            for index, shape in enumerate(simulation.collision.shapes):
-                node = self.viewer[f"collision/{index}"]
-                material = geometry.MeshLambertMaterial(
-                    color=0xFF9800 if shape["group"] == "environment" else 0x26A69A, opacity=0.25
-                )
-                if shape["type"] == "box":
-                    node.set_object(geometry.Box(shape["size"]), material)
-                elif shape["type"] == "convex":
-                    node.set_object(
-                        geometry.TriangularMeshGeometry(
-                            np.asarray(shape["vertices"]), np.asarray(shape["faces"], dtype=np.int32)
-                        ),
-                        material,
-                    )
-                else:
-                    node["body"].set_object(geometry.Cylinder(shape["length"], shape["radius"]), material)
-                    rotation = np.eye(4)
-                    rotation[:3, :3] = _pose_from_xyz_rpy([0, 0, 0, np.pi / 2, 0, 0])[:3, :3]
-                    node["body"].set_transform(rotation)
-                    if shape["type"] == "capsule":
-                        for end in (-1, 1):
-                            node[str(end)].set_object(geometry.Sphere(shape["radius"]), material)
-                            tf = np.eye(4)
-                            tf[2, 3] = end * shape["length"] / 2
-                            node[str(end)].set_transform(tf)
-                self.collision_nodes.append(node)
-            self.viewer["collision"].set_property("visible", False)
         self.url = str(self.viewer.url())
         self.update(simulation)
 
-    def set_collision_visible(self, visible):
-        """Toggle collision geometry and avoid sending hidden transforms to MeshCat."""
-        self.collision_visible = bool(visible)
-        self.viewer["collision"].set_property("visible", self.collision_visible)
-
     def update(self, simulation):
         self.visualizer.display(simulation.viewer_q())
-        if self.collision_nodes and self.collision_visible:
-            for node, tf in zip(
-                self.collision_nodes, simulation.collision.placements(simulation.viewer_q()), strict=True
-            ):
-                node.set_transform(tf.homogeneous)
         for side, pose in simulation.targets().items():
             self.viewer[f"targets/{side}"].set_transform(pose)
         for side, pose in simulation.tcp_poses().items():
@@ -750,12 +650,8 @@ def target_status(sample):
         return "error", "IK 失败（QP 求解失败）"
     if sample["position_error_m"] <= 1e-4 and sample["orientation_error_rad"] <= 1e-3:
         return "ok", "已到达目标"
-    if sample.get("collision_hold"):
-        return "limited", "接触障碍物：保持当前姿态（目标在障碍物另一侧）"
     if not (sample["success"] or sample["progress"]):
         return "error", "IK 无进展（目标可能不可达或受关节限位约束）"
-    if sample.get("collision_limited"):
-        return "limited", "跟踪中（碰撞 / 运动约束限速）"
     return "tracking", "跟踪中（IK 正常，受速度 / 加速度限制滞后）"
 
 
@@ -841,14 +737,6 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
             open_button.setEnabled(visualizer is not None)
             open_button.clicked.connect(self._open_meshcat)
             mesh_row.addWidget(open_button)
-            if model.collision:
-                toggle = qt_symbols["QPushButton"]("显示碰撞包络")
-                toggle.setCheckable(True)
-                toggle.setEnabled(visualizer is not None)
-                if visualizer:
-                    toggle.toggled.connect(visualizer.set_collision_visible)
-                mesh_row.addWidget(toggle)
-                root.addWidget(qt_symbols["QLabel"]("仿真碰撞约束已启用：自碰撞 / 双臂 / 环境；异常锁存后需显式重置。"))
             root.addLayout(mesh_row)
 
             tabs = qt_symbols["QTabWidget"]()
@@ -955,10 +843,8 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
         def _apply_fk(self, side):
             """Joint sliders command a planned joint motion; it never teleports.
 
-            A reset placed each slider value directly and checked only that end
-            configuration, so dragging past the table jumped through it once the
-            far side was free. A joint target runs through the same limits and
-            collision gate as IK targets, and stops at the obstacle.
+            A joint target runs through the same limits as IK targets instead of
+            placing the slider value directly.
             """
             if self._syncing:
                 return
@@ -1022,17 +908,6 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
                     f"ori={sample['orientation_error_rad']:.2e} rad, "
                     f"QP failure={sample['qp_failed']}, "
                     f"solve={sample['solve_time_s'] * 1000:.3f} ms"
-                    + (
-                        ", collision="
-                        + (
-                            f"{sample['collision_distance_m'] * 1000:.2f} mm"
-                            if np.isfinite(sample["collision_distance_m"])
-                            else f"> {model.collision.detection_distance * 1000:g} mm"
-                        )
-                        + f", constraints={sample['collision_constraints']}"
-                        if "collision_distance_m" in sample
-                        else ""
-                    )
                     for (side, sample), result in zip(samples.items(), results, strict=True)
                 )
             )
@@ -1053,7 +928,7 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
                 or angle < previous[2] - _STALL_PROGRESS_RAD
             ):
                 self._progress[side] = (target.copy(), position, angle, now)
-            elif level in ("tracking", "limited") and not sample.get("collision_hold") and now - previous[3] > _STALL_WINDOW_S:
+            elif level in ("tracking", "limited") and now - previous[3] > _STALL_WINDOW_S:
                 return "error", f"目标不可达或受限（{_STALL_WINDOW_S:g} s 内误差未再减小）"
             return level, message
 
@@ -1071,10 +946,6 @@ def main():
                         help="end effector for the selected station; legacy station names default to TacCap")
     parser.add_argument("--list-models", action="store_true", help="list packaged model IDs and exit")
     parser.add_argument("--recipe", type=Path, help="use the real robot recipe native settings and TCP")
-    parser.add_argument(
-        "--collision-profile",
-        help="auto, a collision JSON, or off; overrides the recipe's native_collision_profile (simulation only)",
-    )
     parser.add_argument("--safety-config", type=Path, help="JSON overrides for simulation tuning only")
     parser.add_argument(
         "--show-config", action="store_true", help="print effective native parameters without GUI/hardware"
@@ -1113,17 +984,11 @@ def main():
     station = selected.name
     if settings and Assembly(settings.get("native_assembly", station)).name != station:
         parser.error("--station and recipe native_assembly must agree")
-    collision_profile = args.collision_profile
-    if collision_profile is None:
-        collision_profile = (settings or {}).get("native_collision_profile")
-    if collision_profile in ("off", "none", "null"):
-        collision_profile = None
     simulation = StationSimulation(
         station,
         None if args.initial_q is None else np.radians(args.initial_q),
         None if args.tool is None else _pose_from_xyz_rpy(args.tool),
         settings,
-        collision_profile,
     )
     if args.show_config:
         print(json.dumps({side: describe_config(cfg) for side, cfg in simulation.configs.items()}, indent=2))
