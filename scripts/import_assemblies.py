@@ -261,8 +261,6 @@ def import_assemblies(source, destination, identification_readme, recipe_root):
         derived = station / "assembly_taccap_identified.urdf"
         ET.indent(root)
         ET.ElementTree(root).write(derived, encoding="utf-8", xml_declaration=True)
-        from generate_collision_profile import generate
-        generate(derived, station / "collision.json")
         metadata["source_assembly_urdf"] = metadata["assembly_urdf"]
         metadata["source_assembly_sha256"] = metadata["assembly_sha256"]
         metadata["assembly_urdf"] = derived.name

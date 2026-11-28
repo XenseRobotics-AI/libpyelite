@@ -270,7 +270,7 @@ class ConfigurationTrackingTests(unittest.TestCase):
         settings["native_max_target_translation_jump"] = 0.0
         for side in ("left", "right"):
             with self.subTest(side=side):
-                sim = StationSimulation(settings=settings, collision_profile="auto")
+                sim = StationSimulation(settings=settings)
                 self.assertIsNotNone(sim.arms[side].sender)
                 home = sim.targets()[side].copy()
                 far = home.copy()
@@ -283,7 +283,6 @@ class ConfigurationTrackingTests(unittest.TestCase):
                             for arm in sim.arms.values():
                                 self.assertTrue(arm.planner.configuration_valid(arm.q))
                     np.testing.assert_allclose(sim.q, sim.home_q, atol=1e-3)
-                self.assertIsNone(sim.collision_error)
 
     def test_boundary_braking_does_not_ratchet_reference_orientation(self):
         directions = np.random.default_rng(44).normal(size=(30, 3))

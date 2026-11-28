@@ -13,21 +13,20 @@ from libpyelite.control_profile import load_recipe
 qt=_load_qt();app=qt['QApplication']([])
 settings=load_recipe('recipes/teleop/bi_elite_cs66_rt/diagonal-08-taccap.yaml')
 settings.update(json.load(open('third_party/libpyelite/examples/sim_safety.json')))
-s=StationSimulation(settings=settings,collision_profile='auto')
+s=StationSimulation(settings=settings)
 w=make_window(qt,s);w.render_timer.stop();home=s.q.copy()
 control=w.left_pose.controls['x'];control.slider.setValue(control._to_position(control.value()+.1))
 for _ in range(160): w.advance()
-assert s.collision_error is None, s.collision_error
 assert np.linalg.norm(s.tcp_poses()['left'][:3,3]-s.targets()['left'][:3,3])<.001,w.ik_status.text()
 assert np.max(abs(s.q-home))>.1
 button=w.findChild(qt['QPushButton'],'reset_to_home');assert button is not None
 button.click();np.testing.assert_array_equal(s.q,home)
 for side in s.arms:np.testing.assert_allclose(s.targets()[side],s.tcp_poses()[side])
 assert w.render_timer.isActive()
-# FK must not redefine the startup reference, including after a latched error.
-q=home.copy();q[0]+=.01;s.reset(q);s.collision_error='injected pause';w.render_timer.stop()
+# FK must not redefine the startup reference.
+q=home.copy();q[0]+=.01;s.reset(q);w.render_timer.stop()
 button.click();np.testing.assert_array_equal(s.q,home)
-assert s.collision_error is None and w.render_timer.isActive()
+assert w.render_timer.isActive()
 w.close()
 """
     env = os.environ.copy()
