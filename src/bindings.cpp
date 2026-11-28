@@ -1,7 +1,5 @@
 #include "safety.hpp"
 #include "native_controller.hpp"
-#include "station_collision.hpp"
-#include "station_coordinator.hpp"
 #include <Elite/DashboardClient.hpp>
 #include <Elite/RobotConfPackage.hpp>
 #include <pybind11/pybind11.h>
@@ -105,68 +103,6 @@ PYBIND11_MODULE(_native,m) {
     .def("status",&ComplianceController::status)
     .def("model_torque",&ComplianceController::modelTorque)
     .def("tcp_jacobian",&ComplianceController::tcpJacobian);
-  py::class_<CollisionShape>(m,"CollisionShape").def(py::init<>())
-#define CSH(name) .def_readwrite(#name,&CollisionShape::name)
-    CSH(frame) CSH(type) CSH(size) CSH(radius) CSH(length) CSH(xyz) CSH(rpy) CSH(vertices) CSH(faces);
-#undef CSH
-  py::class_<ClearanceResult>(m,"ClearanceResult")
-    .def_readonly("safe",&ClearanceResult::safe).def_readonly("minimum_distance",&ClearanceResult::minimum_distance)
-    .def_readonly("pair",&ClearanceResult::pair).def_readonly("clearance",&ClearanceResult::clearance);
-  py::class_<StationCollisionModel,std::shared_ptr<StationCollisionModel>>(m,"StationCollisionModel")
-    .def(py::init<const std::string&,std::vector<CollisionShape>,std::vector<std::array<int,2>>,std::vector<double>,double,double,double>(),
-      py::arg("urdf"),py::arg("shapes"),py::arg("pairs"),py::arg("margins"),py::arg("detection_distance"),py::arg("gain"),py::arg("qp_buffer"))
-    .def_property_readonly("nq",&StationCollisionModel::nq)
-    .def("check",&StationCollisionModel::check,py::arg("q"),py::arg("cutoff")=-1.0)
-    .def("linearize",[](StationCollisionModel &self,const Eigen::VectorXd &q,const std::vector<int> &indices) {
-      Eigen::MatrixXd rows; Eigen::VectorXd bounds; ClearanceResult closest;
-      self.linearize(q,indices,rows,bounds,closest);
-      std::vector<std::tuple<int,double,Eigen::Vector3d,Eigen::Vector3d>> contacts;
-      for(const auto &c:self.contacts()) contacts.emplace_back(c.pair,c.distance,c.point1,c.point2);
-      return py::make_tuple(rows,bounds,closest,contacts);
-    })
-    .def("linearize_retreat",[](StationCollisionModel &self,const Eigen::VectorXd &q,const std::vector<int> &indices) {
-      Eigen::MatrixXd rows; Eigen::VectorXd bounds; ClearanceResult closest;
-      const bool separated=self.linearizeRetreat(q,indices,rows,bounds,closest);
-      std::vector<std::tuple<int,double,Eigen::Vector3d,Eigen::Vector3d>> contacts;
-      for(const auto &c:self.contacts()) contacts.emplace_back(c.pair,c.distance,c.point1,c.point2);
-      return py::make_tuple(separated,rows,bounds,closest,contacts);
-    })
-    .def("verify_step",&StationCollisionModel::verifyStep,py::arg("q0"),py::arg("q1"),py::arg("resolution")=0.002)
-    .def("verify_retreat",&StationCollisionModel::verifyRetreat,py::arg("q0"),py::arg("q1"))
-    .def("placements",&StationCollisionModel::placements)
-    .def_property_readonly("last_narrow_phase_calls",&StationCollisionModel::lastNarrowPhaseCalls)
-    .def_property_readonly("last_sampled_pairs",&StationCollisionModel::lastSampledPairs);
-  py::class_<GuardResult>(m,"GuardResult")
-    .def_readonly("q",&GuardResult::q).def_readonly("held",&GuardResult::held)
-    .def_readonly("limited",&GuardResult::limited).def_readonly("clearance",&GuardResult::clearance)
-    .def_readonly("constraints",&GuardResult::constraints).def_readonly("solve_time_s",&GuardResult::solve_time_s)
-    .def_readonly("reference_iterations",&GuardResult::reference_iterations)
-    .def_readonly("output_iterations",&GuardResult::output_iterations)
-    .def_readonly("sampled_pairs",&GuardResult::sampled_pairs)
-    .def_readonly("gripper_age_s",&GuardResult::gripper_age_s)
-    .def_readonly("gripper_sequence",&GuardResult::gripper_sequence)
-    .def_readonly("measured_geometry_hold",&GuardResult::measured_geometry_hold);
-  py::class_<StationGuard,std::shared_ptr<StationGuard>>(m,"StationGuard")
-    .def(py::init<std::shared_ptr<StationCollisionModel>,const std::string&,const Eigen::VectorXd&,const std::array<PinkPose,2>&>(),
-      py::arg("collision"),py::arg("station_urdf"),py::arg("default_q"),py::arg("tools"))
-    .def("tick",&StationGuard::tick,py::arg("left").none(true),py::arg("right").none(true),
-      py::arg("left_fixed"),py::arg("right_fixed"),py::arg("now"))
-    .def("reset",&StationGuard::reset)
-    .def("configure_grippers",&StationGuard::configureGrippers,py::arg("joints"),py::arg("sides"),py::arg("max_age_s"))
-    .def("update_grippers",&StationGuard::updateGrippers,py::arg("positions"),py::arg("sample_times"),
-      py::arg("sequences"),py::arg("valid"))
-    .def("station_q",static_cast<Eigen::VectorXd (StationGuard::*)(const std::array<PinkArmVector,2>&) const>(
-      &StationGuard::stationQ));
-  py::class_<ProjectionQP>(m,"ProjectionQP").def(py::init<>())
-    .def("solve",&ProjectionQP::solve,py::arg("metric"),py::arg("proposed"),py::arg("lower"),py::arg("upper"),
-      py::arg("soft_lower"),py::arg("soft_upper"),py::arg("g"),py::arg("h"))
-    .def_property_readonly("last_iterations",&ProjectionQP::lastIterations)
-    .def_property_readonly("last_converged",&ProjectionQP::lastConverged)
-    .def_property_readonly("last_repair",&ProjectionQP::lastRepair);
-  py::class_<CoordinatorStatus>(m,"CoordinatorStatus")
-    .def_readonly("running",&CoordinatorStatus::running).def_readonly("error",&CoordinatorStatus::error)
-    .def_readonly("last",&CoordinatorStatus::last).def_readonly("ticks",&CoordinatorStatus::ticks)
-    .def_readonly("overruns",&CoordinatorStatus::overruns).def_readonly("max_tick_s",&CoordinatorStatus::max_tick_s);
   m.def("interpolate_pose",&interpolatePose);
   m.def("pose_from_rotvec",&poseFromRotvec);
   m.def("pose_from_controller_tcp",&poseFromControllerTcp);
@@ -223,8 +159,6 @@ PYBIND11_MODULE(_native,m) {
     .def("stopControl",&NativeDriver::stopControl,Release())
     .def("writeIdle",&NativeDriver::writeIdle,Release())
     .def("rebiasContact",&NativeDriver::rebiasContact,Release())
-    .def("setExternalPlanning",&NativeDriver::setExternalPlanning,Release())
-    .def("externalPlanning",&NativeDriver::externalPlanning)
     .def("setPayload",&NativeDriver::setPayload,Release())
     .def("getPrimaryPackage",&NativeDriver::getPrimaryPackage,Release())
     .def("moveJ",&NativeDriver::moveJ,Release())
@@ -232,12 +166,4 @@ PYBIND11_MODULE(_native,m) {
     .def("submit",&NativeDriver::submit,py::arg("pose"),py::arg("duration")=0,Release())
     .def("submit_joints",&NativeDriver::submitJoints,Release())
     .def("status",&NativeDriver::status,Release());
-  py::class_<StationCoordinator>(m,"StationCoordinator")
-    .def(py::init<std::shared_ptr<StationGuard>,NativeDriver&,NativeDriver&,
-                  std::shared_ptr<ELITE::RtsiIOInterface>,std::shared_ptr<ELITE::RtsiIOInterface>>(),
-      py::arg("guard"),py::arg("left"),py::arg("right"),py::arg("left_rtsi"),py::arg("right_rtsi"),
-      py::keep_alive<1,3>(),py::keep_alive<1,4>())
-    .def("start",&StationCoordinator::start,Release())
-    .def("stop",&StationCoordinator::stop,Release())
-    .def("status",&StationCoordinator::status);
 }

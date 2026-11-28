@@ -1,7 +1,6 @@
 #pragma once
 #include "compliance.hpp"
 #include "planner.hpp"
-#include "command_handoff.hpp"
 #include <Elite/EliteDriver.hpp>
 #include <Elite/RtsiIOInterface.hpp>
 #include <atomic>
@@ -44,7 +43,6 @@ struct NativeStatus {
   ComplianceStatus contact;  // contact_monitor estimate; biased=false while zeroing
   double max_sender_gap_s{0}, max_write_s{0};  // longest sender period and reverse-socket write seen
 };
-class StationCoordinator;
 class NativeDriver {
  public:
   explicit NativeDriver(DriverConfig config);
@@ -60,16 +58,11 @@ class NativeDriver {
   NativeStatus status() const;
   void moveJ(const PinkArmVector &q, double duration, int timeout_ms);
   bool writeIdle(int timeout_ms);
-  // Coordinated mode: no planner thread of its own; a StationCoordinator plans
-  // both arms each period under the station collision layer. Set before startServo.
-  void setExternalPlanning(bool external);
-  bool externalPlanning() const { return external_planning_; }
   // Re-zero the contact monitor; the arm must stay still and untouched for bias_time.
   void rebiasContact();
   bool setPayload(double mass, const ELITE::vector3d_t &cog);
   bool getPrimaryPackage(std::shared_ptr<ELITE::PrimaryPackage> package, int timeout_ms);
  private:
-  friend class StationCoordinator;
   struct Target {
     PinkPose pose{kIdentityPose};
     PinkArmVector q{};
@@ -86,15 +79,11 @@ class NativeDriver {
   std::unique_ptr<ELITE::EliteDriver> driver_;
   std::shared_ptr<ELITE::RtsiIOInterface> rtsi_;
   std::unique_ptr<ComplianceController> contact_;
-  std::atomic<bool> running_{false}, rebias_contact_{false}, external_planning_{false};
-  // Coordinated planning, called by StationCoordinator with lifecycle_mutex_ held.
-  void consumeTarget(std::uint64_t &consumed, Target &target);
-  void publish(const Target &target, double begin);
+  std::atomic<bool> running_{false}, rebias_contact_{false};
   std::thread planner_thread_, sender_thread_;
   mutable std::mutex mutex_;
   std::mutex lifecycle_mutex_;
   Target target_;
-  CommandHandoff command_handoff_;
   NativeStatus status_;
   double command_time_{0};
   std::uint64_t generation_{0};

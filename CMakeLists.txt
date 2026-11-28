@@ -33,8 +33,7 @@ list(FILTER RUCKIG_SOURCES EXCLUDE REGEX "cloud_client|python")
 add_library(elite_ruckig STATIC ${RUCKIG_SOURCES})
 target_include_directories(elite_ruckig PUBLIC vendor/ruckig/include)
 pybind11_add_module(_native NO_EXTRAS src/pink_ik.cpp src/planner.cpp
-  src/compliance.cpp src/station_collision.cpp src/projection_qp.cpp src/station_guard.cpp
-  src/native_controller.cpp src/station_coordinator.cpp src/bindings.cpp)
+  src/compliance.cpp src/native_controller.cpp src/bindings.cpp)
 target_include_directories(_native PRIVATE src)
 target_link_libraries(_native PRIVATE elite_ruckig pinocchio::pinocchio coal::coal
   elite-cs-series-sdk::static Threads::Threads ${CMAKE_DL_LIBS})
