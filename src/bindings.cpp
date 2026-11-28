@@ -67,7 +67,7 @@ PYBIND11_MODULE(_native,m) {
 #undef PS
   py::class_<Planner>(m,"Planner")
     .def(py::init<const std::string&,const PinkPose&,PinkIKOptions,PlannerConfig>())
-    .def("reanchor",&Planner::reanchor).def("reference",&Planner::reference).def("set_reference",&Planner::setReference).def("plan_reference",&Planner::planReference).def("advance",&Planner::advance).def("seed",&Planner::seed).def("submit",&Planner::submit,
+    .def("reanchor",&Planner::reanchor).def("reference",&Planner::reference).def("set_reference",&Planner::setReference).def("plan_reference",&Planner::planReference).def("advance",&Planner::advance).def("hold",&Planner::hold).def("seed",&Planner::seed).def("submit",&Planner::submit,
       py::arg("target"),py::arg("arrival"),py::arg("sequence"),py::arg("duration")=0)
     .def("submit_joints",&Planner::submitJoints).def("tick",&Planner::tick)
     .def("cancel",&Planner::cancel).def("status",&Planner::status)
@@ -75,6 +75,9 @@ PYBIND11_MODULE(_native,m) {
     .def("command_upper_limits",[](const Planner &s){return s.model().commandUpperLimits();})
     .def("configuration_valid",[](const Planner &s,const PinkArmVector &q){return s.model().configurationValid(q);})
     .def("make_sender_limiter",&Planner::makeMotionLimiter)
+    .def_property_readonly("pending",&Planner::pending)
+    .def_property_readonly("joint_mode",&Planner::jointMode)
+    .def_property_readonly("goal",&Planner::goal)
     .def("pose",&Planner::pose).def("q",&Planner::q);
   py::class_<MotionLimiter>(m,"MotionLimiter")
     .def(py::init<double,PinkArmVector,PinkArmVector,PinkArmVector,PinkArmVector,PinkArmVector>())
