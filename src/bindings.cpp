@@ -1,5 +1,6 @@
 #include "safety.hpp"
-#include "native_controller.hpp"
+#include "paired_servo.hpp"
+#include <pybind11/functional.h>
 #include <Elite/DashboardClient.hpp>
 #include <Elite/RobotConfPackage.hpp>
 #include <pybind11/pybind11.h>
@@ -118,7 +119,7 @@ PYBIND11_MODULE(_native,m) {
 #undef DC
   py::class_<NativeStatus>(m,"NativeStatus")
 #define NS(name) .def_readonly(#name,&NativeStatus::name)
-    NS(planner) NS(running) NS(reset_active) NS(error) NS(planner_overruns) NS(command_sequence) NS(sent_sequence)
+    NS(planner) NS(running) NS(reset_active) NS(error) NS(planner_overruns) NS(intercepted_steps) NS(command_sequence) NS(sent_sequence)
     NS(commanded_q) NS(commanded_pose) NS(sent_q) NS(sent_velocity) NS(sent_acceleration) NS(contact) NS(max_sender_gap_s) NS(max_write_s);
 #undef NS
   py::class_<ELITE::RtsiIOInterface,std::shared_ptr<ELITE::RtsiIOInterface>>(m,"RtsiIOInterface")
@@ -164,6 +165,15 @@ PYBIND11_MODULE(_native,m) {
     .def("moveJ",&NativeDriver::moveJ,Release())
     .def("cancel",&NativeDriver::cancel,Release())
     .def("submit",&NativeDriver::submit,py::arg("pose"),py::arg("duration")=0,Release())
-    .def("submit_joints",&NativeDriver::submitJoints,Release())
+    .def("submit_joints",&NativeDriver::submitJoints,py::arg("q"),py::arg("expected_interceptions")=py::none(),Release())
     .def("status",&NativeDriver::status,Release());
+  py::class_<JointStep>(m,"JointStep")
+#define JS(name) .def_readonly(#name,&JointStep::name)
+    JS(active) JS(previous) JS(candidate) JS(lower) JS(upper) JS(max_velocity)
+    JS(joint_motion_limits) JS(max_acceleration) JS(max_jerk);
+#undef JS
+  py::class_<PairedServo>(m,"PairedServo")
+    .def(py::init<NativeDriver&,NativeDriver&,std::shared_ptr<ELITE::RtsiIOInterface>,
+                  std::shared_ptr<ELITE::RtsiIOInterface>>(),py::keep_alive<1,2>(),py::keep_alive<1,3>())
+    .def("tick",&PairedServo::tick,Release());
 }

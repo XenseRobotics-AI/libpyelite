@@ -274,6 +274,13 @@ consumes the same assembly URDF plus a `collision.json` supplied by the asset
 layer. This package ships kinematics and control only: IK damping remains 0.001,
 and it adds no distance constraints.
 
+A host can attach `libpyelite._native.PairedServo(left_driver, right_driver,
+left_rtsi, right_rtsi)` to two stopped native drivers. Once their servos are
+running, call `pair.tick(filter)` each period. The callback receives both joint
+steps and the period in seconds. Return the accepted joint pair and a boolean
+request to discard the active targets and hold at that pair. Each sender
+acknowledges its socket write before the planner advances.
+
 ### 可配置运动限制
 
 新增关节速度/加速度/jerk、突变阈值、反馈故障和接触力检查接口。示例参数在

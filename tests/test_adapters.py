@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 import threading
 import time
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 import unittest
 from unittest.mock import Mock
 
@@ -70,15 +70,17 @@ class AdapterTests(unittest.TestCase):
         mode = SimpleNamespace(CARTESIAN_SERVO="cartesian")
         methods = extract(
             ROBOTS / "bi_elite_cs66_rt/bi_elite_cs66_rt.py", "BiEliteCS66RT",
-            ["_send_arm_action"],
+            ["send_action", "_send_action", "_action_during_reset", "_send_arm_action"],
             {"np": np, "Any": object, "BiEliteCS66RTControlMode": mode, "time": time,
+             "_SIDES": ("left",), "_controller_tcp_to_pose6": np.asarray,
              "_pose6_to_matrix": lambda p: np.array(_native.pose_from_rotvec(p)).reshape(4, 4)},
         )
-        status = SimpleNamespace(reset_active=False)
         driver, gripper = Mock(), Mock()
-        driver.status.return_value = status
         pose = np.array([0.1, 0.2, 0.3, 0., 0., 0.])
         obj = SimpleNamespace(
+            _joint_reset=SimpleNamespace(lock=threading.Lock(), active=False, closing=False),
+            _check_recording_ready=Mock(), is_connected=True,
+            _rtsi={"left": Mock(getActualTCPPose=Mock(return_value=pose))},
             _driver={"left": driver}, _gripper={"left": gripper},
             _gripper_key={"left": "left_gripper.pos"},
             config=SimpleNamespace(control_mode="cartesian"),
@@ -89,14 +91,15 @@ class AdapterTests(unittest.TestCase):
             _tcp_rotvec_to_feature_values=lambda side, p: {"left_tcp.x": float(p[0])},
         )
         action = {"left_gripper.pos": 0.5}
-        sent = {}
-        methods["_send_arm_action"](obj, "left", action, sent)
+        for name, method in methods.items():
+            setattr(obj, name, MethodType(method, obj))
+        sent = obj.send_action(action)
         driver.submit_target.assert_called_once()
         driver.writeServoj.assert_not_called()
         np.testing.assert_allclose(driver.submit_target.call_args.args[0][:3, 3], pose[:3])
         self.assertEqual(sent["left_gripper.pos"], 0.5)
-        status.reset_active = True
-        methods["_send_arm_action"](obj, "left", action, {})
+        obj._joint_reset.active = True
+        obj.send_action(action)
         driver.submit_target.assert_called_once()
         self.assertEqual(gripper.set_gripper_position.call_count, 2)
 

@@ -1,10 +1,12 @@
 #pragma once
 #include "compliance.hpp"
 #include "planner.hpp"
+#include "command_handoff.hpp"
 #include <Elite/EliteDriver.hpp>
 #include <Elite/RtsiIOInterface.hpp>
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <thread>
 
 namespace libpyelite {
@@ -36,13 +38,14 @@ struct NativeStatus {
   bool running{false};
   bool reset_active{false};
   std::string error;
-  std::uint64_t planner_overruns{0};
+  std::uint64_t planner_overruns{0}, intercepted_steps{0};
   std::uint64_t command_sequence{0}, sent_sequence{0};
   PinkArmVector commanded_q{}, sent_q{}, sent_velocity{}, sent_acceleration{};
   PinkPose commanded_pose{kIdentityPose};
   ComplianceStatus contact;  // contact_monitor estimate; biased=false while zeroing
   double max_sender_gap_s{0}, max_write_s{0};  // longest sender period and reverse-socket write seen
 };
+class PairedServo;
 class NativeDriver {
  public:
   explicit NativeDriver(DriverConfig config);
@@ -54,7 +57,7 @@ class NativeDriver {
   void stopControl(int timeout_ms);
   void cancel();
   std::uint64_t submit(const PinkPose &pose, double duration=0);
-  std::uint64_t submitJoints(const PinkArmVector &q);
+  std::uint64_t submitJoints(const PinkArmVector &q, std::optional<std::uint64_t> expected_interceptions = {});
   NativeStatus status() const;
   void moveJ(const PinkArmVector &q, double duration, int timeout_ms);
   bool writeIdle(int timeout_ms);
@@ -63,6 +66,7 @@ class NativeDriver {
   bool setPayload(double mass, const ELITE::vector3d_t &cog);
   bool getPrimaryPackage(std::shared_ptr<ELITE::PrimaryPackage> package, int timeout_ms);
  private:
+  friend class PairedServo;
   struct Target {
     PinkPose pose{kIdentityPose};
     PinkArmVector q{};
@@ -70,6 +74,7 @@ class NativeDriver {
     std::uint64_t sequence{0};
     bool joint{false}, cancel{false};
   };
+  void stopServoLocked();
   void planLoop() noexcept;
   void sendLoop() noexcept;
   void fail(const std::string &message) noexcept;
@@ -79,11 +84,15 @@ class NativeDriver {
   std::unique_ptr<ELITE::EliteDriver> driver_;
   std::shared_ptr<ELITE::RtsiIOInterface> rtsi_;
   std::unique_ptr<ComplianceController> contact_;
-  std::atomic<bool> running_{false}, rebias_contact_{false};
+  std::atomic<bool> running_{false}, rebias_contact_{false}, external_planning_{false};
+  // Coordinated planning, called by PairedServo with lifecycle_mutex_ held.
+  void consumeTarget(std::uint64_t &consumed, Target &target);
+  void publish(const Target &target, double begin);
   std::thread planner_thread_, sender_thread_;
   mutable std::mutex mutex_;
   std::mutex lifecycle_mutex_;
   Target target_;
+  CommandHandoff command_handoff_;
   NativeStatus status_;
   double command_time_{0};
   std::uint64_t generation_{0};
