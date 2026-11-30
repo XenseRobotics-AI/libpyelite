@@ -212,8 +212,9 @@ class _Slider:
         self.steps = 20_000
         self.callbacks: list[Callable[[float], None]] = []
         self.label = qt["QLabel"](label)
-        self.label.setMinimumWidth(92)
+        self.label.setMinimumWidth(max(92, self.label.sizeHint().width()))
         self.slider = qt["QSlider"](qt["Qt"].Orientation.Horizontal)
+        self.slider.setMinimumWidth(self.label.fontMetrics().horizontalAdvance("0000"))
         self.slider.setRange(0, self.steps)
         self.slider.setTracking(True)
         self.spin = qt["QDoubleSpinBox"]()
@@ -667,6 +668,12 @@ _STALL_PROGRESS_RAD = 5e-3
 
 def make_window(qt, model, visualizer=None, xyz_range=0.3):
     """Tianji window layout, with six joints per arm and native streaming control."""
+    from .qt_layout import ControlPage
+
+    def wrapped_label(text):
+        label = qt["QLabel"](text)
+        label.setWordWrap(True)
+        return label
 
     class EliteSimWindow(qt["QMainWindow"]):
         def __init__(self):
@@ -713,15 +720,17 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
         def _build_ui(self, qt_symbols: Mapping[str, Any]) -> None:
             central = qt_symbols["QWidget"]()
             root = qt_symbols["QVBoxLayout"](central)
-            title = qt_symbols["QLabel"](model.assembly.model.label + " 双臂 FK / IK 仿真")
+            title = wrapped_label(model.assembly.model.label + " 双臂 FK / IK 仿真")
             title.setStyleSheet("font-size: 20px; font-weight: 600;")
             root.addWidget(title)
             if model.assembly.metadata.get("simulation_only"):
-                root.addWidget(qt_symbols["QLabel"]("DH 碰撞测试模型 · TCP 位于法兰，尚未提供 DH TCP 标定"))
-            root.addWidget(qt_symbols["QLabel"](f"URDF: {model.urdf_path}"))
+                root.addWidget(wrapped_label("DH 碰撞测试模型 · TCP 位于法兰，尚未提供 DH TCP 标定"))
+            urdf_label = wrapped_label(f"URDF: {Path(model.urdf_path).name}")
+            urdf_label.setToolTip(str(model.urdf_path))
+            root.addWidget(urdf_label)
             profile = describe_config(model.configs["left"])
             root.addWidget(
-                qt_symbols["QLabel"](
+                wrapped_label(
                     f"Native Planner（与真机共用）：周期 {profile['planner']['period'] * 1000:g} ms，"
                     f"连续 IK ≤{profile['streaming_iteration_budget']} 次，"
                     f"离线 IK ≤{profile['ik']['max_iterations']} 次，阻尼 {profile['ik']['damping']:g}；"
@@ -729,7 +738,7 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
                 )
             )
             mesh_row = qt_symbols["QHBoxLayout"]()
-            self.mesh_status = qt_symbols["QLabel"](
+            self.mesh_status = wrapped_label(
                 f"MeshCat: {visualizer.url}" if visualizer is not None else "MeshCat: disabled"
             )
             mesh_row.addWidget(self.mesh_status, 1)
@@ -740,22 +749,20 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
             root.addLayout(mesh_row)
 
             tabs = qt_symbols["QTabWidget"]()
-            fk_page = qt_symbols["QWidget"]()
-            fk_layout = qt_symbols["QVBoxLayout"](fk_page)
-            fk_layout.addWidget(qt_symbols["QLabel"]("FK：拖动关节滑条或点击应用，发送关节目标（受速度 / 加速度 / 碰撞约束，不是瞬移）。"))
-            joint_row = qt_symbols["QHBoxLayout"]()
+            fk_page = ControlPage()
+            fk_layout = fk_page.body
+            fk_layout.addWidget(wrapped_label("FK：拖动关节滑条或点击应用，发送关节目标（受速度 / 加速度 / 碰撞约束，不是瞬移）。"))
+            joint_row = fk_page.add_row()
             limits = np.asarray(model.joint_limits, dtype=float)
             self.left_joints = _JointSliders(qt_symbols, "左臂关节", model.left_joint_names, limits[:ARM_DOF])
             self.right_joints = _JointSliders(qt_symbols, "右臂关节", model.right_joint_names, limits[ARM_DOF:])
             joint_row.addWidget(self.left_joints.widget)
             joint_row.addWidget(self.right_joints.widget)
-            fk_layout.addLayout(joint_row)
-            fk_buttons = qt_symbols["QHBoxLayout"]()
+            fk_buttons = fk_page.add_row()
             for label, side in (("应用左臂 FK", "left"), ("应用右臂 FK", "right"), ("应用双臂 FK", "both")):
                 button = qt_symbols["QPushButton"](label)
                 button.clicked.connect(lambda _checked=False, selected=side: self._apply_fk(selected))
                 fk_buttons.addWidget(button)
-            fk_layout.addLayout(fk_buttons)
             self.fk_status = qt_symbols["QLabel"]()
             self.fk_status.setWordWrap(True)
             self.fk_status.setStyleSheet("font-family: monospace;")
@@ -765,22 +772,21 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
             self.left_joints.connect(lambda _value: self._apply_fk("left"))
             self.right_joints.connect(lambda _value: self._apply_fk("right"))
 
-            ik_page = qt_symbols["QWidget"]()
-            ik_layout = qt_symbols["QVBoxLayout"](ik_page)
+            ik_page = ControlPage()
+            ik_layout = ik_page.body
             ik_layout.addWidget(
-                qt_symbols["QLabel"](
+                wrapped_label(
                     f"IK：世界坐标 XYZ / RPY；XYZ 局部范围 ±{xyz_range:g} m（不保证所有位姿可达）。绿色=已到达，橙色=跟踪中，红色=IK 失败或目标不可达。"
                 )
             )
-            pose_row = qt_symbols["QHBoxLayout"]()
+            pose_row = ik_page.add_row()
             self.left_pose = _PoseSliders(qt_symbols, "左臂 TCP 目标", model.tcp_poses()["left"][:3, 3], xyz_range)
             self.right_pose = _PoseSliders(qt_symbols, "右臂 TCP 目标", model.tcp_poses()["right"][:3, 3], xyz_range)
             pose_row.addWidget(self.left_pose.widget)
             pose_row.addWidget(self.right_pose.widget)
-            ik_layout.addLayout(pose_row)
             self.left_pose.connect(lambda _value: self._schedule_ik("left"))
             self.right_pose.connect(lambda _value: self._schedule_ik("right"))
-            ik_buttons = qt_symbols["QHBoxLayout"]()
+            ik_buttons = ik_page.add_row()
             for label, side in (("求解左臂", "left"), ("求解右臂", "right"), ("求解双臂", "both")):
                 button = qt_symbols["QPushButton"](label)
                 button.clicked.connect(lambda _checked=False, selected=side: self._solve(selected))
@@ -788,7 +794,6 @@ def make_window(qt, model, visualizer=None, xyz_range=0.3):
             sync_button = qt_symbols["QPushButton"]("从当前 FK 同步目标")
             sync_button.clicked.connect(self._sync_from_q)
             ik_buttons.addWidget(sync_button)
-            ik_layout.addLayout(ik_buttons)
             self.ik_status = qt_symbols["QLabel"]()
             self.ik_status.setWordWrap(True)
             self.ik_status.setStyleSheet("font-family: monospace;")
