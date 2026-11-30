@@ -79,10 +79,10 @@ class ControlProfileTests(unittest.TestCase):
             profile = json.loads((assembly.root / "simulation_profile.json").read_text())
             recipe = load_recipe(ROOT / f"recipes/teleop/bi_elite_cs66_rt/{name}-taccap.yaml")
             for side in ("left", "right"):
-                self.assertEqual(
-                    describe_config(native_config(profile, side, assembly)),
-                    describe_config(native_config(recipe, side, assembly)),
-                )
-            if name == "diagonal-08":
-                cfg = native_config(profile, "left", assembly)
-                np.testing.assert_allclose(np.asarray(cfg.tool).reshape(4, 4)[:3, 3], [0.0019, -0.04363, 0.21187])
+                packaged = describe_config(native_config(profile, side, assembly))
+                calibrated = describe_config(native_config(recipe, side, assembly))
+                if name == "diagonal-08":
+                    # The default simulator uses the model's fingertip origin with the recipe's axes.
+                    np.testing.assert_allclose(np.array(packaged.pop("tool"))[:3, :3],
+                                               np.array(calibrated.pop("tool"))[:3, :3])
+                self.assertEqual(packaged, calibrated)

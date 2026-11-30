@@ -26,6 +26,8 @@ class StationSimulationTests(unittest.TestCase):
         for side, pose in sim.tcp_poses().items():
             np.testing.assert_allclose(data.oMf[sim.model.getFrameId(side+"_tool0")].homogeneous @ sim.arms[side].tool,
                                        pose, atol=1e-10)
+            fingertip = data.oMf[sim.model.getFrameId(f"{side}_tool_taccap_eef_link")]
+            np.testing.assert_allclose(pose[:3, 3], fingertip.translation, atol=1e-10, rtol=0)
 
     def test_changed_target_is_submitted_on_next_tick(self):
         sim = StationSimulation()

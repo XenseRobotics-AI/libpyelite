@@ -34,21 +34,21 @@ def origin_matrix(joint):
     return matrix
 
 
-def fixed_transform(root, child):
+def fixed_transform(root, child, ancestor="world"):
     parents = {j.find("child").get("link"): j for j in root.findall("joint")}
     matrix = np.eye(4)
     visited = set()
-    while child in parents:
+    while child != ancestor and child in parents:
         if child in visited:
             raise ValueError("Cycle in assembly URDF")
         visited.add(child)
         joint = parents[child]
         if joint.get("type") != "fixed":
-            raise ValueError(f"Base path contains moving joint: {joint.get('name')}")
+            raise ValueError(f"Fixed path contains moving joint: {joint.get('name')}")
         matrix = origin_matrix(joint) @ matrix
         child = joint.find("parent").get("link")
-    if child != "world":
-        raise ValueError(f"Unexpected root {child}")
+    if child != ancestor:
+        raise ValueError(f"Fixed path ended at {child}, expected {ancestor}")
     return matrix
 
 
@@ -290,6 +290,19 @@ def write_simulation_profiles(destination, recipe_root):
         profile = {key: value for key, value in values.items()
                    if key in SIMULATION_PROFILE_KEYS or key.startswith("native_")}
         profile["source"] = {"path": f"recipes/teleop/bi_elite_cs66_rt/{recipe.name}", "sha256": digest(recipe)}
+        if name == "diagonal-08":
+            station = destination / name
+            urdf = json.loads((station / "control.json").read_text())["assembly_urdf"]
+            root = ET.parse(station / urdf).getroot()
+            for side in ("left", "right"):
+                flange = f"{side}_flange"
+                tool0 = fixed_transform(root, f"{side}_tool0", flange)
+                fingertip = fixed_transform(root, f"{side}_tool_taccap_eef_link", flange)
+                tool = np.array(profile[f"{side}_tool_transform"], dtype=float).reshape(4, 4)
+                # Preserve the recipe's TCP axes and use the mounted model's closed fingertip centre.
+                tool[:3, 3] = np.round(tool0[:3, :3].T @ (fingertip[:3, 3] - tool0[:3, 3]), 12)
+                profile[f"{side}_tool_transform"] = tool.ravel().tolist()
+            profile["source"]["tcp_origin"] = f"{urdf}: each arm's tool_taccap_eef_link in tool0 coordinates"
         (destination / name / "simulation_profile.json").write_text(json.dumps(profile, indent=2) + "\n")
 
 

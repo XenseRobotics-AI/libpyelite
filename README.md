@@ -241,7 +241,9 @@ python -m libpyelite.sim --recipe recipes/teleop/bi_elite_cs66_rt/diagonal-08-ta
 Without `--recipe`, a packaged snapshot of the relevant station recipe fields is used,
 with its source SHA-256. The bimanual adapter defaults are 1.0 m/s, 3.14 rad/s,
 1.0-s command stale timeout; these are distinct from the standalone native defaults.
-Bench 08 uses its recipe-calibrated TCP [0.00190, -0.04363, 0.21187] m, not identity.
+For bench 08 with TacCap, the default simulation takes each TCP origin from the centre of
+the closed fingertips in the mounted URDF and uses the recipe's TCP orientation.
+Passing `--recipe` selects the TCP calibration recorded in that recipe.
 `--tool` and `--initial-q` are explicit testing overrides and can break recipe parity.
 The GUI simulates the native planner, not controller servo lag or the LeRobot adapter's
 optional feedback-DH target guards. Equal native parameters do not claim full plant parity.
