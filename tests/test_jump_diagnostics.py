@@ -107,6 +107,44 @@ class JumpDiagnosticTests(unittest.TestCase):
         p.submit(target_from(p).ravel(), 0.044, 11)
         self.assertEqual(p.status().sequence, 11)
 
+    def test_paired_hold_accepts_a_continuous_stream_without_replaying_blocked_motion(self):
+        p = planner()
+        p.submit(target_from(p, 0.095).ravel(), 1.0, 271)
+        p.intercept(LEFT)
+        np.testing.assert_array_equal(p.tick(1.01), LEFT)
+        self.assertTrue(p.status().idle)
+        p.intercept(LEFT)  # another held servo tick before the next input
+        p.submit(target_from(p, 0.10225).ravel(), 1.033, 272)
+        self.assertAlmostEqual(p.intercepted_translation_gap, 0.10225)
+        p.intercept(LEFT)
+        with self.assertRaisesRegex(ValueError, "Cartesian target jump rejected"):
+            p.submit(target_from(p, 0.25).ravel(), 1.06, 273)
+        with self.assertRaisesRegex(ValueError, "native_max_target_rotation_jump"):
+            p.submit(target_from(p, 0.105, 0.4).ravel(), 1.06, 273)
+        # A grip re-anchor onto the arm immediately clears the accumulated gap.
+        p.submit(target_from(p).ravel(), 1.07, 273)
+        self.assertEqual(p.intercepted_translation_gap, 0)
+        np.testing.assert_array_equal(p.tick(1.071), LEFT)
+        retreat = target_from(p, -0.02)
+        p.submit(retreat.ravel(), 1.10, 274)
+        for tick in range(60):
+            p.tick(1.10 + tick * 0.004)
+        np.testing.assert_allclose(np.reshape(p.pose(), (4, 4))[:3, 3], retreat[:3, 3], atol=0.002)
+
+    def test_intercepted_reference_expires_and_never_survives_cancel_or_reseed(self):
+        for end in ("stale", "cancel", "seed"):
+            with self.subTest(end=end):
+                p = planner()
+                p.submit(target_from(p, 0.095).ravel(), 1.0, 1)
+                p.intercept(LEFT)
+                if end == "cancel":
+                    p.cancel()
+                elif end == "seed":
+                    p.seed(LEFT)
+                arrival = 2.0 if end == "stale" else 1.033
+                with self.assertRaisesRegex(ValueError, "previous_reference=planned_pose"):
+                    p.submit(target_from(p, 0.10225).ravel(), arrival, 2)
+
     def test_translation_boundary_is_strict_and_reports_small_excess(self):
         c = PlannerConfig()
         p = planner(c)

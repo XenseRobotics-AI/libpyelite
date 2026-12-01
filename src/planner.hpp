@@ -60,6 +60,10 @@ class Planner {
  public:
   Planner(const std::string &urdf, const PinkPose &tool, PinkIKOptions ik, PlannerConfig config);
   void seed(const PinkArmVector &q);
+  // Stop at an approved paired step. A fresh Cartesian input remains a jump
+  // reference only; motion requires a new submission.
+  void intercept(const PinkArmVector &q);
+  double interceptedTranslationGap() const;
   void reanchor(const PinkArmVector &q,const PinkArmVector &v,const PinkArmVector &a);
   // Discard an unexecuted reference at a forced stop, retaining target and freshness.
   void hold(const PinkArmVector &q, double now);
@@ -104,6 +108,7 @@ class Planner {
   static constexpr double kStillVelocity=1e-6;  // rad/s, a projected reference is never exactly still
   PinkPose pose_{kIdentityPose}, start_{kIdentityPose}, target_{kIdentityPose};
   double arrival_{-1}, start_time_{0}, duration_{0};
+  double intercepted_arrival_{-1};
   bool seeded_{false}, reset_{false}, joint_mode_{false}, first_tick_{false};
   PlannerStatus status_;
   std::unique_ptr<MotionLimiter> limiter_;

@@ -66,6 +66,7 @@ PYBIND11_MODULE(_native,m) {
 #undef PS
   py::class_<Planner>(m,"Planner")
     .def(py::init<const std::string&,const PinkPose&,PinkIKOptions,PlannerConfig>())
+    .def("intercept",&Planner::intercept).def_property_readonly("intercepted_translation_gap",&Planner::interceptedTranslationGap)
     .def("reanchor",&Planner::reanchor).def("reference",&Planner::reference).def("set_reference",&Planner::setReference).def("plan_reference",&Planner::planReference).def("advance",&Planner::advance).def("hold",&Planner::hold).def("seed",&Planner::seed).def("submit",&Planner::submit,
       py::arg("target"),py::arg("arrival"),py::arg("sequence"),py::arg("duration")=0)
     .def("submit_joints",&Planner::submitJoints).def("tick",&Planner::tick)
@@ -170,7 +171,7 @@ PYBIND11_MODULE(_native,m) {
   py::class_<JointStep>(m,"JointStep")
 #define JS(name) .def_readonly(#name,&JointStep::name)
     JS(active) JS(previous) JS(candidate) JS(lower) JS(upper) JS(max_velocity)
-    JS(joint_motion_limits) JS(max_acceleration) JS(max_jerk);
+    JS(joint_motion_limits) JS(max_acceleration) JS(max_jerk) JS(intercepted_translation_gap);
 #undef JS
   py::class_<PairedServo>(m,"PairedServo")
     .def(py::init<NativeDriver&,NativeDriver&,std::shared_ptr<ELITE::RtsiIOInterface>,

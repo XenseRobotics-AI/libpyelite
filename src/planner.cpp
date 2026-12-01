@@ -133,6 +133,16 @@ void Planner::seed(const PinkArmVector &q) {
   status_.boundary_limited=false; status_.boundary_braking=false;
   if(smoother_) smoother_->reset(pose_);
 }
+void Planner::intercept(const PinkArmVector &q) {
+  const double last_input = joint_mode_ || reset_ ? -1 : std::max(arrival_, intercepted_arrival_);
+  seed(q);
+  intercepted_arrival_ = last_input;
+}
+double Planner::interceptedTranslationGap() const {
+  if(intercepted_arrival_ < 0 || config_.max_target_translation_jump <= 0) return 0;
+  const double gap = (matrix(target_).block<3,1>(0,3) - matrix(pose_).block<3,1>(0,3)).norm();
+  return gap > config_.max_target_translation_jump ? gap : 0;
+}
 void Planner::reanchor(const PinkArmVector &q,const PinkArmVector &v,const PinkArmVector &a) {
   if(!model_.configurationValid(q)) throw std::invalid_argument("Output reanchor violates saved configuration");
   if(!limiter_) {
@@ -176,6 +186,7 @@ void Planner::hold(const PinkArmVector &q, double now) {
   }
 }
 void Planner::cancel() {
+  intercepted_arrival_ = -1;
   // A Cartesian-smoothed motion brakes along its own TCP path; joint braking
   // would bend it. Joint-mode motions and the unsmoothed path brake per joint.
   cartesian_stop_=smoother_ && !joint_mode_ && status_.moving && !stopping_;
@@ -204,7 +215,18 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
       (config_.max_target_rotation_jump>0 && Eigen::Quaterniond(from.block<3,3>(0,0)).angularDistance(
         Eigen::Quaterniond(requested.block<3,3>(0,0)))>config_.max_target_rotation_jump);
   };
-  if(duration==0 && jumps(arrival_<0?pose_:target_) && jumps(pose_)) {
+  const bool fresh_intercept = intercepted_arrival_ >= 0 && arrival >= intercepted_arrival_ &&
+      arrival - intercepted_arrival_ <= config_.stale_timeout;
+  bool previous_target = arrival_ >= 0;
+  if(intercepted_arrival_ >= 0) {
+    // Only translation lag is recoverable. Preserve the held-pose rotation
+    // check on the first input after each interception.
+    previous_target = fresh_intercept && (previous_target || config_.max_target_rotation_jump <= 0 ||
+        Eigen::Quaterniond(matrix(pose_).block<3,3>(0,0)).angularDistance(
+            Eigen::Quaterniond(requested.block<3,3>(0,0))) <= config_.max_target_rotation_jump);
+  }
+  const auto &previous = previous_target ? target_ : pose_;
+  if(duration==0 && jumps(previous) && jumps(pose_)) {
     // Format only on rejection; keep the streaming checks and their short-circuit
     // behavior unchanged. Report both references: they can trip different limits.
     auto error=jumpError("Cartesian",config_,seq,status_.sequence);
@@ -212,7 +234,7 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
           << " m" << (config_.max_target_translation_jump==0?" (disabled)":"")
           << ", native_max_target_rotation_jump=" << config_.max_target_rotation_jump
           << " rad" << (config_.max_target_rotation_jump==0?" (disabled)":"") << "}"
-          << "; previous_reference=" << (arrival_<0?"planned_pose":"previous_target");
+          << "; previous_reference=" << (previous_target?"previous_target":"planned_pose");
     const auto describe=[&](const char *name,const PinkPose &reference) {
       const auto from=matrix(reference);
       const double translation=(from.block<3,1>(0,3)-requested.block<3,1>(0,3)).norm();
@@ -226,7 +248,7 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
       if(rotation_exceeded) error << "native_max_target_rotation_jump";
       error << "]}";
     };
-    describe("previous",arrival_<0?pose_:target_);
+    describe("previous",previous);
     describe("planned_pose",pose_);
     throw std::invalid_argument(error.str());
   }
@@ -245,6 +267,8 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
   start_=continuing?goal_:(limiter_?ref_pose_:pose_); target_=target;
   auto a=matrix(start_),b=matrix(target_);
   const double distance=(a.block<3,1>(0,3)-b.block<3,1>(0,3)).norm();
+  if(!fresh_intercept || duration > 0 || interceptedTranslationGap() == 0) intercepted_arrival_ = -1;
+  else intercepted_arrival_ = arrival;
   const double angle=Eigen::Quaterniond(a.block<3,3>(0,0)).angularDistance(Eigen::Quaterniond(b.block<3,3>(0,0)));
   reset_=duration>0; joint_mode_=false;
   // Tianji arrival-time interpolation, rebased at the current planned pose.
@@ -289,6 +313,8 @@ PinkArmVector Planner::tick(double now) {
 }
 bool Planner::planReference(double now) {
   if(!seeded_||!std::isfinite(now)) throw std::logic_error("Invalid planner tick");
+  if(intercepted_arrival_ >= 0 && now - intercepted_arrival_ > config_.stale_timeout)
+    intercepted_arrival_ = -1;
   pending_=false;
   status_.boundary_limited=false; status_.boundary_braking=false;
   if(arrival_>=0 && !reset_ && now-arrival_>config_.stale_timeout) {

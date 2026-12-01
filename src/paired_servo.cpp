@@ -58,6 +58,7 @@ void PairedServo::tick(const StepFilter &filter) {
       auto &planner = driver.planner_;
       const auto &config = planner.config();
       step.previous = planner.q();
+      step.intercepted_translation_gap = planner.interceptedTranslationGap();
       step.candidate = planner.tick(now);
       step.lower = planner.model().commandLowerLimits();
       step.upper = planner.model().commandUpperLimits();
@@ -88,7 +89,7 @@ void PairedServo::tick(const StepFilter &filter) {
       }
       if(!planner.model().configurationBoxValid(lo,hi))
         throw std::runtime_error("Filtered step violates the saved configuration");
-      if(hold) planner.seed(q);  // discard the rest of this target
+      if(hold) planner.intercept(q);
       else if(q!=steps[i].candidate) planner.reanchor(q, velocity, planner.status().joint_acceleration);
     }
     for(std::size_t i=0; i<2; ++i) {
@@ -97,7 +98,7 @@ void PairedServo::tick(const StepFilter &filter) {
       if(hold) {
         std::lock_guard<std::mutex> lock(driver.mutex_);
         // A reference queued while the filter ran belongs to the interrupted stream.
-        consumed_[i] = driver.target_.sequence;
+        if(!driver.target_.cancel) consumed_[i] = driver.target_.sequence;
         ++driver.status_.intercepted_steps;
       }
       driver.publish(targets[i], now);

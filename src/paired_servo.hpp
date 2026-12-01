@@ -7,6 +7,7 @@ namespace libpyelite {
 // A host filters the pair after planning and before either sender sees the step.
 struct JointStep {
   bool active{}, joint_motion_limits{};
+  double intercepted_translation_gap{};  // target-to-TCP distance in metres when over the limit, else zero
   PinkArmVector previous{}, candidate{}, lower{}, upper{}, max_velocity{}, max_acceleration{}, max_jerk{};
 };
 using JointPair = std::array<PinkArmVector, 2>;

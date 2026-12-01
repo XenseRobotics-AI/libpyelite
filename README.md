@@ -281,6 +281,13 @@ steps and the period in seconds. Return the accepted joint pair and a boolean
 request to discard the active targets and hold at that pair. Each sender
 acknowledges its socket write before the planner advances.
 
+After a paired hold, the next fresh Cartesian input is also checked against
+the last accepted input. A continuous stream can keep moving its target while
+the arm remains at the obstacle. The callback receives the full distance in
+`JointStep.intercepted_translation_gap` (metres) while this gap exceeds the
+translation jump limit. Every candidate step still goes through the filter.
+Cancellation, reseeding and stale input clear the held stream's reference.
+
 ### 可配置运动限制
 
 新增关节速度/加速度/jerk、突变阈值、反馈故障和接触力检查接口。示例参数在
