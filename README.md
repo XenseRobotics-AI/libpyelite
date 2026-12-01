@@ -47,6 +47,14 @@ measured TCP (default 5 mm / 0.05 rad); mismatch refuses servo startup instead
 of estimating calibration from a single pose. Verify multi-pose FK on hardware.
 Current station start/home q and mount rotations remain in the LeRobot config.
 
+Before starting the servo, the driver observes at least three fresh joint
+samples over 40 ms (ten periods at 250 Hz). Each joint's position span must
+stay within `max_start_joint_speed * 0.040` radians. The final sample must
+also satisfy the original speed limit on every joint. An isolated speed
+spike delays startup until a quiet sample arrives. With the default feedback
+timeout, the driver allows up to 500 ms to settle and reports the limiting
+joint on a motion timeout.
+
 ## Streaming contract
 
 submit_target replaces pending/uncompleted ordinary targets. Rebase starts from

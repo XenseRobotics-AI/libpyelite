@@ -74,6 +74,7 @@ class NativeDriver {
     std::uint64_t sequence{0};
     bool joint{false}, cancel{false};
   };
+  void waitForStationarySeed(PinkArmVector &q, PinkArmVector &tcp);
   void stopServoLocked();
   void planLoop() noexcept;
   void sendLoop() noexcept;

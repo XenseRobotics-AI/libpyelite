@@ -1,5 +1,6 @@
 #include "native_controller.hpp"
 #include "safety.hpp"
+#include "stationary_seed.hpp"
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <chrono>
@@ -56,6 +57,53 @@ bool NativeDriver::writeIdle(int ms) {
   if(running_) throw std::logic_error("Native sender owns the reverse socket");
   return driver_->writeIdle(ms);
 }
+void NativeDriver::waitForStationarySeed(PinkArmVector &q, PinkArmVector &tcp) {
+  StationarySeedWindow window(config_.max_start_joint_speed);
+  double previous_stamp = rtsi_->getTimestamp();
+  double last_fresh = now();
+  const double deadline = last_fresh + std::max(0.5, 3 * config_.feedback_timeout);
+  double next_idle = last_fresh;
+  int failed_writes = 0;
+  while (true) {
+    const double time = now();
+    if (!rtsi_->isConnected() || !driver_->isRobotConnected())
+      throw std::runtime_error("Lost feedback or external control during servo initialization");
+    if (time - last_fresh >= config_.feedback_timeout)
+      throw std::runtime_error("RTSI timestamp is not advancing on coherent servo seed feedback");
+    if (time >= deadline)
+      throw std::runtime_error("Servo initialization timed out waiting for stationary joints: " + window.diagnostic());
+
+    const double stamp = rtsi_->getTimestamp();
+    if (!std::isfinite(previous_stamp) || !std::isfinite(stamp) || stamp < previous_stamp)
+      throw std::runtime_error("Invalid or backward RTSI timestamp during servo initialization");
+    if (stamp > previous_stamp && stamp > 0) {
+      q = rtsi_->getActualJointPositions();
+      tcp = rtsi_->getActualTCPPose();
+      const auto velocity = rtsi_->getActualJointVelocity();
+      if (stamp == rtsi_->getTimestamp()) {
+        if (previous_stamp > 0 && stamp - previous_stamp > config_.feedback_timeout)
+          throw std::runtime_error("Gap in RTSI servo seed feedback exceeds the feedback timeout");
+        previous_stamp = stamp;
+        last_fresh = time;
+        checkFeedbackSafety();
+        if (window.observe(stamp, q, velocity)) return;
+      }
+    }
+    // MoveJ has returned, but its reverse socket still expects a heartbeat.
+    // No joint targets are sent while waiting for a stationary seed.
+    if (time >= next_idle) {
+      if (driver_->writeIdle(config_.command_timeout_ms)) {
+        failed_writes = 0;
+        next_idle = time + config_.command_timeout_ms / 2000.0;
+      } else {
+        if (++failed_writes >= config_.max_consecutive_write_failures)
+          throw std::runtime_error("Servo initialization idle keepalive failed");
+        next_idle = time + config_.servoj_time;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
 void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
   std::lock_guard<std::mutex> lifecycle(lifecycle_mutex_);
   if(running_) return;
@@ -64,23 +112,8 @@ void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
   if(!rtsi || !rtsi->isConnected() || !driver_->isRobotConnected())
     throw std::runtime_error("Cannot start servo without feedback and external control");
   rtsi_=std::move(rtsi);
-  // Wait for an advancing controller timestamp; cached/stale/zero feedback is not a seed.
-  const double initial=rtsi_->getTimestamp(),deadline=now()+config_.feedback_timeout;
-  double stamp=initial;
-  while(stamp==initial && now()<deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1)); stamp=rtsi_->getTimestamp();
-  }
-  if(!std::isfinite(stamp)||stamp<=0||stamp==initial)
-    throw std::runtime_error("RTSI timestamp is not advancing");
   PinkArmVector q{},tcp{};
-  bool coherent=false;
-  for(int retry=0;retry<20;++retry) {
-    double before=rtsi_->getTimestamp();
-    q=rtsi_->getActualJointPositions(); tcp=rtsi_->getActualTCPPose();
-    if(before==rtsi_->getTimestamp()) { coherent=true; break; }
-  }
-  if(!coherent) throw std::runtime_error("Could not obtain a coherent RTSI seed");
-  checkFeedbackSafety();
+  waitForStationarySeed(q,tcp);
   if(contact_) {
     // A recipe without the field reads as zeros, which would silently disable sensing.
     const auto tau=rtsi_->getActualJointTorques();
@@ -88,9 +121,6 @@ void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
       throw std::runtime_error("contact_monitor needs actual_joint_torques in the RTSI output recipe");
     contact_->rebias(); rebias_contact_=false;
   }
-  for(double speed:rtsi_->getActualJointVelocity())
-    if(!std::isfinite(speed)||std::abs(speed)>config_.max_start_joint_speed)
-      throw std::runtime_error("Servo initialization requires stationary valid joint feedback");
   planner_.seed(q);
   const auto fk=planner_.pose(),actual=poseFromControllerTcp(tcp);
   if(!validPose(actual)) throw std::runtime_error("Invalid measured TCP");
