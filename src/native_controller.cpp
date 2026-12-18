@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
 namespace libpyelite {
@@ -26,6 +28,7 @@ NativeDriver::NativeDriver(DriverConfig config)
       config_.fk_position_tolerance,config_.fk_orientation_tolerance})
     if(!std::isfinite(v)||v<=0) throw std::invalid_argument("Invalid native timeout or FK tolerance");
   if(config_.command_timeout_ms<=0) throw std::invalid_argument("Invalid command timeout");
+  validateSenderPriority(config_.sender_rt_priority);
   if(config_.max_consecutive_write_failures<1) throw std::invalid_argument("Invalid write failure tolerance");
   for(double value:config_.max_contact_wrench)
     if(!std::isfinite(value)||value<0) throw std::invalid_argument("Invalid wrench trip threshold");
@@ -141,7 +144,20 @@ void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
   }
   try {
     if(!external_planning_) planner_thread_=std::thread(&NativeDriver::planLoop,this);
-    sender_thread_=std::thread(&NativeDriver::sendLoop,this);
+    SenderScheduling scheduling;
+    const auto &arm=config_.planner.arm_name;
+    {
+      // sendLoop takes this lock before its first feedback read or socket write.
+      std::lock_guard<std::mutex> lock(mutex_);
+      sender_thread_=std::thread(&NativeDriver::sendLoop,this);
+      scheduling=configureSender(sender_thread_,config_.sender_rt_priority,arm);
+      status_.sender_scheduling=scheduling;
+    }
+    std::fprintf(stderr,"[libpyelite %s] sender requested=%s/%d effective_policy=%d effective_priority=%d%s%s\n",
+        arm.empty()?"single":arm.c_str(),config_.sender_rt_priority?"SCHED_FIFO":"inherit",
+        config_.sender_rt_priority,scheduling.policy,scheduling.priority,
+        scheduling.error?" WARNING: check CAP_SYS_NICE/rtprio, scheduling error: ":"",
+        scheduling.error?std::strerror(scheduling.error):"");
   } catch(...) {
     running_=false;
     if(planner_thread_.joinable()) planner_thread_.join();
@@ -255,9 +271,9 @@ void NativeDriver::planLoop() noexcept {
   catch(...) { fail("Unknown native planner failure"); }
 }
 void NativeDriver::sendLoop() noexcept {
-  auto next=Clock::now(); double last_stamp=rtsi_->getTimestamp(),fresh=now();
   PinkArmVector last_sent;
   { std::lock_guard<std::mutex> lock(mutex_); last_sent=status_.commanded_q; }
+  auto next=Clock::now(); double last_stamp=rtsi_->getTimestamp(),fresh=now();
   int failed_writes=0;
   const auto velocity=planner_.model().velocityLimits();
   auto sender_limiter=planner_.makeMotionLimiter(last_sent);

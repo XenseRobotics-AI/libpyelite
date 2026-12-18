@@ -14,6 +14,7 @@ namespace py=pybind11;
 using namespace libpyelite;
 using Release=py::call_guard<py::gil_scoped_release>;
 PYBIND11_MODULE(_native,m) {
+  m.attr("BUILD_REVISION")=LIBPYELITE_REVISION;
   py::class_<ELITE::PrimaryPackage,std::shared_ptr<ELITE::PrimaryPackage>>(m,"PrimaryPackage");
   py::class_<ELITE::KinematicsInfo,ELITE::PrimaryPackage,std::shared_ptr<ELITE::KinematicsInfo>>(m,"KinematicsInfo")
     .def(py::init<>())
@@ -113,14 +114,30 @@ PYBIND11_MODULE(_native,m) {
 #define DC(name) .def_readwrite(#name,&DriverConfig::name)
     DC(robot_ip) DC(local_ip) DC(script_file_path) DC(headless_mode)
     DC(reverse_port) DC(script_sender_port) DC(trajectory_port) DC(script_command_port)
-    DC(servoj_time) DC(servoj_lookahead_time) DC(servoj_gain) DC(stopj_acc)
+    DC(servoj_time) DC(servoj_lookahead_time) DC(servoj_gain) DC(stopj_acc) DC(sender_rt_priority)
     DC(model_path) DC(tool) DC(ik) DC(planner) DC(command_timeout_ms) DC(max_consecutive_write_failures)
     DC(feedback_timeout) DC(planner_timeout) DC(fk_position_tolerance) DC(fk_orientation_tolerance)
     DC(check_robot_safety) DC(max_contact_wrench) DC(max_start_joint_speed) DC(contact_monitor);
 #undef DC
+  py::class_<SenderScheduling>(m,"SenderScheduling")
+    .def_readonly("policy",&SenderScheduling::policy)
+    .def_readonly("priority",&SenderScheduling::priority)
+    .def_readonly("error",&SenderScheduling::error);
+  // Exercise the same setup without opening a socket or elevating Python.
+  m.def("probe_sender_scheduling",[](int priority) {
+    validateSenderPriority(priority);
+    std::mutex gate;
+    std::unique_lock<std::mutex> lock(gate);
+    std::thread worker([&gate] { std::lock_guard<std::mutex> wait(gate); });
+    const auto result=configureSender(worker,priority,"");
+    lock.unlock();
+    worker.join();
+    return result;
+  },Release());
   py::class_<NativeStatus>(m,"NativeStatus")
 #define NS(name) .def_readonly(#name,&NativeStatus::name)
     NS(planner) NS(running) NS(reset_active) NS(error) NS(planner_overruns) NS(intercepted_steps) NS(command_sequence) NS(sent_sequence)
+    NS(sender_scheduling)
     NS(commanded_q) NS(commanded_pose) NS(sent_q) NS(sent_velocity) NS(sent_acceleration) NS(contact) NS(max_sender_gap_s) NS(max_write_s);
 #undef NS
   py::class_<ELITE::RtsiIOInterface,std::shared_ptr<ELITE::RtsiIOInterface>>(m,"RtsiIOInterface")

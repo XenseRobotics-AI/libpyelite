@@ -135,6 +135,7 @@ def configure_native_driver(cfg, settings, tool=None, side=None, world_from_base
     if contact is not None:
         cfg.contact_monitor = contact
     cfg.command_timeout_ms = values.get("command_timeout_ms", cfg.command_timeout_ms)
+    cfg.sender_rt_priority = values.get("sender_rt_priority", cfg.sender_rt_priority)
     cfg.max_consecutive_write_failures = values.get(
         "servo_failure_tolerance_ticks", SERVO_FAILURE_TOLERANCE_TICKS
     )
@@ -166,6 +167,7 @@ def describe_config(cfg):
                 "feedback_timeout",
                 "planner_timeout",
                 "command_timeout_ms",
+                "sender_rt_priority",
                 "max_consecutive_write_failures",
             )
         },

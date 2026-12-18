@@ -2,13 +2,14 @@
 
 import ast
 import json
+import os
 import unittest
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
-from libpyelite import EliteDriverConfig
+from libpyelite import EliteDriverConfig, _native
 from libpyelite.assembly import Assembly
 from libpyelite.control_profile import describe_config, load_recipe, native_config
 
@@ -16,6 +17,31 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class ControlProfileTests(unittest.TestCase):
+    def test_sender_priority_and_offline_probe(self):
+        assembly = Assembly("diagonal-08")
+        self.assertEqual(native_config({}, "left", assembly).sender_rt_priority, 40)
+        for priority in (0, 1, 40, 99):
+            cfg = native_config({"sender_rt_priority": priority}, "right", assembly)
+            self.assertEqual(cfg.sender_rt_priority, priority)
+        for priority in (-1, 100):
+            with self.assertRaisesRegex(ValueError, "sender_rt_priority"):
+                _native.probe_sender_scheduling(priority)
+
+    @unittest.skipUnless(hasattr(os, "sched_getscheduler"), "Linux scheduling")
+    def test_sender_scheduling_does_not_change_caller(self):
+        def current():
+            return os.sched_getscheduler(0), os.sched_getparam(0).sched_priority
+
+        inherited = current()
+        result = _native.probe_sender_scheduling(0)
+        self.assertEqual((result.policy, result.priority, result.error), (*inherited, 0))
+        result = _native.probe_sender_scheduling(40)
+        if result.error:
+            self.assertEqual((result.policy, result.priority), inherited)
+        else:
+            self.assertEqual((result.policy, result.priority), (os.SCHED_FIFO, 40))
+        self.assertEqual(current(), inherited)
+
     def test_servo_failure_tolerance_maps_to_native_sender(self):
         assembly = Assembly("diagonal-07")
         configured = native_config({"servo_failure_tolerance_ticks": 40}, "left", assembly)

@@ -34,6 +34,18 @@ add_library(elite_ruckig STATIC ${RUCKIG_SOURCES})
 target_include_directories(elite_ruckig PUBLIC vendor/ruckig/include)
 pybind11_add_module(_native NO_EXTRAS src/pink_ik.cpp src/planner.cpp
   src/compliance.cpp src/native_controller.cpp src/paired_servo.cpp src/bindings.cpp)
+# Wheel version numbers can span several incompatible native APIs. Record the
+# checkout in the binary itself, including when the checkout is a Git submodule.
+set(ELITE_REVISION "unknown")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(COMMAND git rev-parse HEAD WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE ELITE_HEAD OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+  if(ELITE_HEAD MATCHES "^[0-9a-f]+$")
+    set(ELITE_REVISION "${ELITE_HEAD}")
+  endif()
+endif()
+set_property(SOURCE src/bindings.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+  LIBPYELITE_REVISION="${ELITE_REVISION}")
 target_include_directories(_native PRIVATE src)
 target_link_libraries(_native PRIVATE elite_ruckig pinocchio::pinocchio coal::coal
   elite-cs-series-sdk::static Threads::Threads ${CMAKE_DL_LIBS})

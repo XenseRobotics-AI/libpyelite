@@ -2,6 +2,7 @@
 #include "compliance.hpp"
 #include "planner.hpp"
 #include "command_handoff.hpp"
+#include "sender_scheduling.hpp"
 #include <Elite/EliteDriver.hpp>
 #include <Elite/RtsiIOInterface.hpp>
 #include <atomic>
@@ -17,6 +18,7 @@ struct DriverConfig : ELITE::EliteDriverConfig {
   PinkIKOptions ik;
   PlannerConfig planner;
   int command_timeout_ms{500};
+  int sender_rt_priority{40};  // Linux SCHED_FIFO, 0 keeps inherited scheduling
   // Reverse-socket writes fail transiently right after the external control
   // script comes up; fault only after this many consecutive failed periods.
   int max_consecutive_write_failures{1};
@@ -39,6 +41,7 @@ struct NativeStatus {
   bool reset_active{false};
   std::string error;
   std::uint64_t planner_overruns{0}, intercepted_steps{0};
+  SenderScheduling sender_scheduling;
   std::uint64_t command_sequence{0}, sent_sequence{0};
   PinkArmVector commanded_q{}, sent_q{}, sent_velocity{}, sent_acceleration{};
   PinkPose commanded_pose{kIdentityPose};

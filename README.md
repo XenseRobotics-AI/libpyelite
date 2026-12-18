@@ -11,6 +11,20 @@ in **joint** servoJ mode, never controller Cartesian IK. Default period: 4 ms.
 The SDK also retains its native RTSI receiver. No claim of hard real-time:
 the vendor socket write is synchronous and OS/network latency remains relevant.
 
+On Linux each sender requests `SCHED_FIFO` priority 40 before its first write.
+`EliteDriverConfig.sender_rt_priority` accepts 1 through 99, or 0 to inherit
+the launcher's scheduling policy. The driver reports the effective policy,
+priority and any error at startup and through `status().sender_scheduling`.
+On permission failure it warns and keeps the inherited policy. The planner
+and coordinator retain their own scheduling policies. Inspect a running
+process with `ps -T -p PID -o tid,cls,rtprio,comm` and look for `elite-send`,
+`elite-send-l` or `elite-send-r`.
+
+For an offline permission check, call `libpyelite._native.probe_sender_scheduling(40)`.
+It runs on a short-lived thread and returns the same policy, priority and
+error fields. The compiled checkout is available as
+`libpyelite._native.BUILD_REVISION` (unknown for a source archive).
+
 ## Build
 
 Initialize libpyelite and its pinned SDK submodule from the LeRobot checkout:
