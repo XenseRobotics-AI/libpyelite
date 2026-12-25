@@ -99,6 +99,26 @@ class ControlProfileTests(unittest.TestCase):
                     self.assertEqual(simulated.planner.arm_name, side)
                     self.assertEqual(real.ik.streaming_iteration_budget, min(real.ik.max_iterations, 8))
 
+    def test_tcp_speed_precedence_and_servoj_tuning(self):
+        assembly = Assembly("diagonal-08")
+        cfg = native_config(
+            {"max_lin_speed": 1.0, "max_ang_speed": 3.0, "servoj_lookahead_time": 0.05, "servoj_gain": 700},
+            "left",
+            assembly,
+        )
+        self.assertEqual(cfg.planner.max_linear_velocity, 1.0)
+        self.assertEqual(cfg.planner.max_angular_velocity, 3.0)
+        self.assertAlmostEqual(cfg.servoj_lookahead_time, 0.05, places=6)
+        self.assertEqual(cfg.servoj_gain, 700)
+        with self.assertWarnsRegex(DeprecationWarning, "native_max_tcp_linear_velocity"):
+            legacy = native_config({"native_max_tcp_linear_velocity": 0.8}, "left", assembly)
+        self.assertEqual(legacy.planner.max_linear_velocity, 0.8)
+        with (
+            self.assertWarnsRegex(DeprecationWarning, "native_max_tcp_linear_velocity"),
+            self.assertRaisesRegex(ValueError, "conflicts with deprecated"),
+        ):
+            native_config({"max_lin_speed": 1.0, "native_max_tcp_linear_velocity": 0.5}, "left", assembly)
+
     def test_packaged_profile_matches_recipe(self):
         for name in ("diagonal-07", "diagonal-08"):
             assembly = Assembly(name)

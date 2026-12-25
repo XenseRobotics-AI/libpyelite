@@ -1,7 +1,5 @@
 {
   "native_cartesian_motion_limits": true,
-  "native_max_tcp_linear_velocity": 0.5,
-  "native_max_tcp_angular_velocity": 1.0,
   "native_max_linear_acceleration": 5.0,
   "native_max_angular_acceleration": 10.0,
   "native_max_linear_jerk": 1000.0,

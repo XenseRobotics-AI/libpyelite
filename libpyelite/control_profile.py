@@ -4,6 +4,8 @@ No drivers are constructed. TCP, timing, tolerances and numerical IK settings
 come from the native option objects; recipe overrides pass through the same code.
 """
 
+import math
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -91,19 +93,48 @@ def contact_monitor_config(values, side=None, world_from_base=None):
 SERVO_FAILURE_TOLERANCE_TICKS = 250
 
 
+def _resolve_tcp_speed(values, canonical_key, legacy_key, default):
+    canonical = values.get(canonical_key)
+    legacy = values.get(legacy_key)
+    for key, value in ((canonical_key, canonical), (legacy_key, legacy)):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise ValueError(f"{key} must be finite and positive, got {value}")
+    if legacy is not None:
+        warnings.warn(
+            f"{legacy_key} is deprecated; use {canonical_key} instead.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+    if canonical is not None and legacy is not None:
+        if not math.isclose(canonical, legacy, rel_tol=1e-9, abs_tol=1e-12):
+            raise ValueError(
+                f"{canonical_key}={canonical} conflicts with deprecated {legacy_key}={legacy}; "
+                f"set only {canonical_key}."
+            )
+        return canonical
+    if canonical is not None:
+        return canonical
+    if legacy is not None:
+        return legacy
+    return default
+
+
 def configure_native_driver(cfg, settings, tool=None, side=None, world_from_base=None):
     values = settings if isinstance(settings, dict) else vars(settings)
     if side is not None:
         cfg.planner.arm_name = side
     cfg.ik.max_iterations = values.get("native_ik_max_iterations", cfg.ik.max_iterations)
     cfg.servoj_time = values.get("servoj_time", cfg.servoj_time)
+    cfg.servoj_lookahead_time = values.get("servoj_lookahead_time", cfg.servoj_lookahead_time)
+    cfg.servoj_gain = values.get("servoj_gain", cfg.servoj_gain)
     cfg.planner.period = cfg.servoj_time
     cfg.planner.stale_timeout = values.get("command_stale_timeout_s", cfg.planner.stale_timeout)
-    cfg.planner.max_linear_velocity = values.get("native_max_tcp_linear_velocity", cfg.planner.max_linear_velocity)
-    cfg.planner.max_angular_velocity = values.get("native_max_tcp_angular_velocity", cfg.planner.max_angular_velocity)
-    for key, field in (("max_lin_speed", "max_linear_velocity"), ("max_ang_speed", "max_angular_velocity")):
-        if values.get(key) is not None:
-            setattr(cfg.planner, field, min(getattr(cfg.planner, field), values[key]))
+    cfg.planner.max_linear_velocity = _resolve_tcp_speed(
+        values, "max_lin_speed", "native_max_tcp_linear_velocity", cfg.planner.max_linear_velocity
+    )
+    cfg.planner.max_angular_velocity = _resolve_tcp_speed(
+        values, "max_ang_speed", "native_max_tcp_angular_velocity", cfg.planner.max_angular_velocity
+    )
     cfg.planner.velocity_scale = values.get("native_joint_velocity_scale", cfg.planner.velocity_scale)
     for key in (
         "joint_motion_limits",
