@@ -179,6 +179,7 @@ void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
         scheduling.error?std::strerror(scheduling.error):"");
   } catch(...) {
     running_=false;
+    command_handoff_.stop();
     if(planner_thread_.joinable()) planner_thread_.join();
     throw;
   }
@@ -263,28 +264,40 @@ void NativeDriver::publish(const Target &target,double begin) {
   if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
 }
 void NativeDriver::planLoop() noexcept {
-  auto next=Clock::now(); std::uint64_t consumed=0;
+  std::uint64_t consumed=0;
   try {
     while(running_) {
-      const double begin=now(); Target target;
+      // Pace the planner 1:1 with the RT sender via command_handoff_ so the
+      // sender never reads a repeated sample due to SCHED_OTHER/SCHED_FIFO
+      // clock-phase drift (which would trip sender_limiter's acceleration gate
+      // and cause brief mid-move braking pauses).
+      const auto timeout=std::chrono::duration_cast<Clock::duration>(
+          std::chrono::duration<double>(config_.planner_timeout));
+      if(!command_handoff_.waitFor(timeout,&running_)) {
+        if(running_) throw std::runtime_error("Sender acknowledgement timed out");
+        break;
+      }
+      const double begin=now();
+      Target target;
       consumeTarget(consumed,target);
       auto q=planner_.tick(begin); auto ps=planner_.status(); auto pose=planner_.pose();
-      bool rollback=false;
-      PinkArmVector published_q{};
+      bool cancelled_mid_tick=false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Cancellation/retarget while IK was running must not publish obsolete work.
-        if(target.sequence==target_.sequence) {
-          status_.planner=ps; status_.commanded_q=q; status_.commanded_pose=pose;
-          status_.reset_active=target.duration>0 && ps.moving;
-          command_time_=now();
+        // Only a cancel arriving mid-tick suppresses
+        // publishing this step; a normal streaming retarget is consumed on the
+        // next period without reseeding and zeroing planner velocity/acceleration.
+        if(target_.cancel && !target.cancel) {
+          cancelled_mid_tick=true;
         } else {
-          rollback=true; published_q=status_.commanded_q;
+          status_.planner=ps; status_.commanded_q=q; status_.commanded_pose=pose;
+          status_.command_sequence=command_handoff_.publish();
+          status_.reset_active=target.sequence==target_.sequence && target.duration>0 && ps.moving;
+          command_time_=now();
         }
         if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
       }
-      if(rollback) planner_.seed(published_q);
-      waitTick(next,config_.servoj_time);
+      if(cancelled_mid_tick) continue;
     }
   } catch(const std::exception &e) { fail(e.what()); }
   catch(...) { fail("Unknown native planner failure"); }
@@ -331,11 +344,11 @@ void NativeDriver::sendLoop() noexcept {
       }
       NativeStatus s; double updated;
       { std::lock_guard<std::mutex> lock(mutex_); s=status_; updated=command_time_; }
-      // A station waiting for this write is not a stalled planner. Its handoff
+      // A producer waiting for this write is not a stalled planner. Its handoff
       // watchdog monitors sender progress; normal planner deadlines resume as
       // soon as this sample is delivered.
-      const bool station_pending=external_planning_ && s.command_sequence!=s.sent_sequence;
-      if(!station_pending && now()-updated>config_.planner_timeout)
+      const bool sample_pending=s.command_sequence!=s.sent_sequence;
+      if(!sample_pending && now()-updated>config_.planner_timeout)
         throw std::runtime_error("Native planner deadline exceeded");
       bool ok;
       // Deliver the final station braking sample before switching to writeIdle.
@@ -378,14 +391,12 @@ void NativeDriver::sendLoop() noexcept {
           }
         }
       }
-      if(external_planning_) {
-        {
-          std::lock_guard<std::mutex> lock(mutex_);
-          if(ok) status_.sent_sequence=s.command_sequence;
-          if(station_pending) command_time_=now();
-        }
-        command_handoff_.completeAttempt(s.command_sequence,ok);
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(ok) status_.sent_sequence=s.command_sequence;
+        if(sample_pending) command_time_=now();
       }
+      command_handoff_.completeAttempt(s.command_sequence,ok);
       // A failed period leaves last_sent unchanged, so the next one re-steps from it.
       failed_writes=ok?0:failed_writes+1;
       if(failed_writes>=config_.max_consecutive_write_failures)
