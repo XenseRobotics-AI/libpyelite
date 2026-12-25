@@ -68,11 +68,16 @@ class AdapterTests(unittest.TestCase):
     def test_bi_target_goes_once_to_native_and_reset_gates_arm(self):
         from libpyelite import _native
         mode = SimpleNamespace(CARTESIAN_SERVO="cartesian")
+        def _command_gripper(g, pos):
+            g.set_gripper_position(pos)
+            return pos
+
         methods = extract(
             ROBOTS / "bi_elite_cs66_rt/bi_elite_cs66_rt.py", "BiEliteCS66RT",
             ["send_action", "_send_action", "_action_during_reset", "_send_arm_action"],
             {"np": np, "Any": object, "BiEliteCS66RTControlMode": mode, "time": time,
              "_SIDES": ("left",), "_controller_tcp_to_pose6": np.asarray,
+             "command_gripper_position": _command_gripper,
              "_pose6_to_matrix": lambda p: np.array(_native.pose_from_rotvec(p)).reshape(4, 4)},
         )
         driver, gripper = Mock(), Mock()
