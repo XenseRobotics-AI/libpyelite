@@ -159,7 +159,7 @@ void NativeDriver::startServo(std::shared_ptr<ELITE::RtsiIOInterface> rtsi) {
     target_=Target{}; target_.sequence=++generation_; target_.cancel=true;
     status_=NativeStatus{}; status_.commanded_q=q; status_.sent_q=q; status_.commanded_pose=fk;
     command_handoff_.reset();
-    command_time_=now(); running_=true;
+    command_time_=now(); write_idle_since_=-1.0; running_=true;
   }
   try {
     if(!external_planning_) planner_thread_=std::thread(&NativeDriver::planLoop,this);
@@ -189,7 +189,12 @@ void NativeDriver::stopServo() {
   stopServoLocked();
 }
 void NativeDriver::stopServoLocked() {
-  running_=false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    running_=false;
+    write_idle_since_=-1.0;
+  }
+  tool_io_cv_.notify_all();
   command_handoff_.stop();
   if(planner_thread_.joinable()) planner_thread_.join();
   if(sender_thread_.joinable()) sender_thread_.join();
@@ -204,8 +209,11 @@ void NativeDriver::checkFeedbackSafety() {
     wrench,config_.max_contact_wrench,config_.check_robot_safety);
 }
 void NativeDriver::fail(const std::string &message) noexcept {
-  std::lock_guard<std::mutex> lock(mutex_);
-  status_.error=message; status_.reset_active=false; running_=false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    status_.error=message; status_.reset_active=false; write_idle_since_=-1.0; running_=false;
+  }
+  tool_io_cv_.notify_all();
   command_handoff_.stop();
 }
 NativeStatus NativeDriver::status() const {
@@ -263,8 +271,49 @@ void NativeDriver::publish(const Target &target,double begin) {
   command_time_=now();
   if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
 }
+void NativeDriver::beginToolIoPause(double settle_s, double timeout_s) {
+  if(!std::isfinite(settle_s)||settle_s<0)
+    throw std::invalid_argument("Tool RS485 settle time must be finite and nonnegative");
+  if(!std::isfinite(timeout_s)||timeout_s<=0)
+    throw std::invalid_argument("Tool RS485 pause timeout must be finite and positive");
+  std::unique_lock<std::mutex> lock(mutex_);
+  if(running_ && external_planning_)
+    throw std::logic_error("Tool RS485 pause is not supported while external PairedServo planning owns the driver");
+  ++tool_io_hold_;
+  if(!running_) return;
+  const auto deadline=Clock::now()+std::chrono::duration_cast<Clock::duration>(
+      std::chrono::duration<double>(timeout_s));
+  while(running_) {
+    if(write_idle_since_>=0.0) {
+      const double elapsed=now()-write_idle_since_;
+      if(elapsed>=settle_s) return;
+      const auto settle_at=Clock::now()+std::chrono::duration_cast<Clock::duration>(
+          std::chrono::duration<double>(settle_s-elapsed));
+      tool_io_cv_.wait_until(lock,std::min(deadline,settle_at));
+      if(!running_) break;
+      if(write_idle_since_>=0.0 && now()-write_idle_since_>=settle_s) return;
+    } else {
+      if(tool_io_cv_.wait_until(lock,deadline)==std::cv_status::timeout && write_idle_since_<0.0) break;
+    }
+    if(Clock::now()>=deadline) break;
+  }
+  if(!running_) {
+    if(!status_.error.empty()) {
+      --tool_io_hold_;
+      throw std::runtime_error("Elite native servo failed while pausing for tool RS485 I/O: "+status_.error);
+    }
+    return;
+  }
+  --tool_io_hold_;
+  throw std::runtime_error("Timed out waiting for Elite servo idle before tool RS485 I/O");
+}
+void NativeDriver::endToolIoPause() noexcept {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if(tool_io_hold_>0) --tool_io_hold_;
+}
 void NativeDriver::planLoop() noexcept {
   std::uint64_t consumed=0;
+  bool was_paused=false;
   try {
     while(running_) {
       // Pace the planner 1:1 with the RT sender via command_handoff_ so the
@@ -278,16 +327,39 @@ void NativeDriver::planLoop() noexcept {
         break;
       }
       const double begin=now();
+      bool paused=false;
+      {
+        std::lock_guard<std::mutex> lock(mutex_);
+        paused=tool_io_hold_>0;
+      }
+      if(paused) {
+        planner_.cancel();
+        auto q=planner_.tick(begin); auto ps=planner_.status(); auto pose=planner_.pose();
+        {
+          std::lock_guard<std::mutex> lock(mutex_);
+          status_.planner=ps; status_.commanded_q=q; status_.commanded_pose=pose;
+          status_.command_sequence=command_handoff_.publish();
+          command_time_=now();
+          if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
+        }
+        was_paused=true;
+        continue;
+      }
+      if(was_paused) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if(!target_.cancel && target_.duration==0 && target_.sequence==consumed) consumed=0;
+        was_paused=false;
+      }
       Target target;
       consumeTarget(consumed,target);
       auto q=planner_.tick(begin); auto ps=planner_.status(); auto pose=planner_.pose();
       bool cancelled_mid_tick=false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Only a cancel arriving mid-tick suppresses
+        // Only a cancel (or tool RS485 pause) arriving mid-tick suppresses
         // publishing this step; a normal streaming retarget is consumed on the
         // next period without reseeding and zeroing planner velocity/acceleration.
-        if(target_.cancel && !target.cancel) {
+        if((target_.cancel && !target.cancel) || tool_io_hold_>0) {
           cancelled_mid_tick=true;
         } else {
           status_.planner=ps; status_.commanded_q=q; status_.commanded_pose=pose;
@@ -358,6 +430,30 @@ void NativeDriver::sendLoop() noexcept {
         last_write=now()-write_begin;
         last_sent=measured;
         if(sender_limiter) sender_limiter->seed(measured);
+        if(ok) {
+          // Even after host-side braking finishes, servoj lookahead lag means
+          // external_control.script's stopj() may still be pushing /dev/slots
+          // while decelerating the physical arm. Only count tool-RS485 settle
+          // time once measured joint speeds drop within the stationary band.
+          const auto actual_vel=rtsi_->getActualJointVelocity();
+          bool physically_stopped=true;
+          for(int i=0;i<6;++i) {
+            if(!std::isfinite(actual_vel[i]) || std::abs(actual_vel[i])>config_.max_start_joint_speed) {
+              physically_stopped=false;
+              break;
+            }
+          }
+          std::lock_guard<std::mutex> lock(mutex_);
+          status_.sent_q=measured;
+          status_.sent_velocity={};
+          status_.sent_acceleration={};
+          if(physically_stopped) {
+            if(write_idle_since_<0.0) write_idle_since_=now();
+            tool_io_cv_.notify_all();
+          } else {
+            write_idle_since_=-1.0;
+          }
+        }
       } else {
         auto q=s.commanded_q;
         // The planner output is already limited; the sender only steps in when a
@@ -381,13 +477,16 @@ void NativeDriver::sendLoop() noexcept {
         const double write_begin=now();
         ok=driver_->writeServoj(q,config_.command_timeout_ms,false);
         last_write=now()-write_begin;
-        if(ok) {
-          last_sent=q;
+        {
           std::lock_guard<std::mutex> lock(mutex_);
-          status_.sent_q=q;
-          if(sender_limiter) {
-            status_.sent_velocity=sender_limiter->velocity();
-            status_.sent_acceleration=sender_limiter->acceleration();
+          write_idle_since_=-1.0;
+          if(ok) {
+            last_sent=q;
+            status_.sent_q=q;
+            if(sender_limiter) {
+              status_.sent_velocity=sender_limiter->velocity();
+              status_.sent_acceleration=sender_limiter->acceleration();
+            }
           }
         }
       }

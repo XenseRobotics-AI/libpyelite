@@ -6,6 +6,7 @@
 #include <Elite/EliteDriver.hpp>
 #include <Elite/RtsiIOInterface.hpp>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -69,6 +70,10 @@ class NativeDriver {
   bool setPayload(double mass, const ELITE::vector3d_t &cog);
   bool setToolVoltage(int voltage);
   bool configureToolRs485(int baudrate, int parity=0, int stop_bits=1);
+  // Temporarily hold MODE_IDLE during tool RS485 transactions to work around
+  // the Elite CS66 crbt.ko slot-14 TX corruption while /dev/slots is active.
+  void beginToolIoPause(double settle_s=0.045, double timeout_s=3.0);
+  void endToolIoPause() noexcept;
   bool getPrimaryPackage(std::shared_ptr<ELITE::PrimaryPackage> package, int timeout_ms);
  private:
   friend class PairedServo;
@@ -96,11 +101,14 @@ class NativeDriver {
   void publish(const Target &target, double begin);
   std::thread planner_thread_, sender_thread_;
   mutable std::mutex mutex_;
+  std::condition_variable tool_io_cv_;
   std::mutex lifecycle_mutex_;
   Target target_;
   CommandHandoff command_handoff_;
   NativeStatus status_;
   double command_time_{0};
+  double write_idle_since_{-1.0};
+  int tool_io_hold_{0};
   std::uint64_t generation_{0};
 };
 }

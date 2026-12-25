@@ -182,6 +182,9 @@ PYBIND11_MODULE(_native,m) {
     .def("setToolVoltage",&NativeDriver::setToolVoltage,py::arg("voltage"),Release())
     .def("configureToolRs485",&NativeDriver::configureToolRs485,
       py::arg("baudrate"),py::arg("parity")=0,py::arg("stop_bits")=1,Release())
+    .def("beginToolIoPause",&NativeDriver::beginToolIoPause,
+      py::arg("settle_s")=0.045,py::arg("timeout_s")=3.0,Release())
+    .def("endToolIoPause",&NativeDriver::endToolIoPause,Release())
     .def("getPrimaryPackage",&NativeDriver::getPrimaryPackage,Release())
     .def("moveJ",&NativeDriver::moveJ,Release())
     .def("cancel",&NativeDriver::cancel,Release())
