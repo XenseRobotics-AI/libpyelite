@@ -60,13 +60,16 @@ PYBIND11_MODULE(_native,m) {
 #undef PC
   py::class_<PlannerStatus>(m,"PlannerStatus")
 #define PS(name) .def_readonly(#name,&PlannerStatus::name)
-    PS(step_scale) PS(waypoint_fraction)
+    PS(step_scale) PS(waypoint_fraction) PS(target_clamped)
     PS(boundary_limited) PS(boundary_braking) PS(boundary_holds)
     PS(reference_position_error) PS(reference_orientation_error)
     PS(sequence) PS(consumed_sequence) PS(ik_failures) PS(moving) PS(stale) PS(idle) PS(solve_time_s) PS(ik) PS(joint_velocity) PS(joint_acceleration) PS(braking);
 #undef PS
   py::class_<Planner>(m,"Planner")
     .def(py::init<const std::string&,const PinkPose&,PinkIKOptions,PlannerConfig>())
+    .def("submit_after_rollback",&Planner::submitAfterRollback,py::arg("feedback"),py::arg("target"),
+         py::arg("arrival"),py::arg("sequence"),py::arg("clamp")=false)
+    .def("submit_clamped",&Planner::submitClamped)
     .def("intercept",&Planner::intercept).def_property_readonly("intercepted_translation_gap",&Planner::interceptedTranslationGap)
     .def("reanchor",&Planner::reanchor).def("reference",&Planner::reference).def("set_reference",&Planner::setReference).def("plan_reference",&Planner::planReference).def("advance",&Planner::advance).def("hold",&Planner::hold).def("seed",&Planner::seed).def("submit",&Planner::submit,
       py::arg("target"),py::arg("arrival"),py::arg("sequence"),py::arg("duration")=0)
@@ -111,10 +114,11 @@ PYBIND11_MODULE(_native,m) {
   m.def("pose_from_controller_tcp",&poseFromControllerTcp);
   m.def("pose_to_rotvec",&poseToRotvec);
   py::class_<DriverConfig>(m,"EliteDriverConfig").def(py::init<>())
+    .def_property_readonly("servo_period",&DriverConfig::servoPeriod)
 #define DC(name) .def_readwrite(#name,&DriverConfig::name)
     DC(robot_ip) DC(local_ip) DC(script_file_path) DC(headless_mode)
     DC(reverse_port) DC(script_sender_port) DC(trajectory_port) DC(script_command_port)
-    DC(servoj_time) DC(servoj_lookahead_time) DC(servoj_gain) DC(stopj_acc) DC(sender_rt_priority)
+    DC(servoj_time) DC(servoj_lookahead_time) DC(servoj_gain) DC(stopj_acc) DC(sender_rt_priority) DC(sync_servo_steps)
     DC(model_path) DC(tool) DC(ik) DC(planner) DC(command_timeout_ms) DC(max_consecutive_write_failures)
     DC(feedback_timeout) DC(planner_timeout) DC(fk_position_tolerance) DC(fk_orientation_tolerance)
     DC(check_robot_safety) DC(max_contact_wrench) DC(max_start_joint_speed) DC(contact_monitor);
@@ -137,7 +141,7 @@ PYBIND11_MODULE(_native,m) {
   py::class_<NativeStatus>(m,"NativeStatus")
 #define NS(name) .def_readonly(#name,&NativeStatus::name)
     NS(planner) NS(running) NS(reset_active) NS(error) NS(planner_overruns) NS(intercepted_steps) NS(command_sequence) NS(sent_sequence)
-    NS(sender_scheduling)
+    NS(sender_scheduling) NS(rollbacks) NS(last_rollback_sequence) NS(last_seed_reason) NS(deferred_retargets)
     NS(commanded_q) NS(commanded_pose) NS(sent_q) NS(sent_velocity) NS(sent_acceleration) NS(contact) NS(max_sender_gap_s) NS(max_write_s);
 #undef NS
   py::class_<ELITE::RtsiIOInterface,std::shared_ptr<ELITE::RtsiIOInterface>>(m,"RtsiIOInterface")
@@ -183,6 +187,7 @@ PYBIND11_MODULE(_native,m) {
     .def("moveJ",&NativeDriver::moveJ,Release())
     .def("cancel",&NativeDriver::cancel,Release())
     .def("submit",&NativeDriver::submit,py::arg("pose"),py::arg("duration")=0,Release())
+    .def("submit_clamped",&NativeDriver::submitClamped,Release())
     .def("submit_joints",&NativeDriver::submitJoints,py::arg("q"),py::arg("expected_interceptions")=py::none(),Release())
     .def("status",&NativeDriver::status,Release());
   py::class_<JointStep>(m,"JointStep")

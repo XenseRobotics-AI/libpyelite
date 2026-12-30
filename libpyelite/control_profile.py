@@ -97,7 +97,7 @@ def configure_native_driver(cfg, settings, tool=None, side=None, world_from_base
         cfg.planner.arm_name = side
     cfg.ik.max_iterations = values.get("native_ik_max_iterations", cfg.ik.max_iterations)
     cfg.servoj_time = values.get("servoj_time", cfg.servoj_time)
-    cfg.planner.period = cfg.servoj_time
+    cfg.planner.period = cfg.servo_period
     cfg.planner.stale_timeout = values.get("command_stale_timeout_s", cfg.planner.stale_timeout)
     cfg.planner.max_linear_velocity = values.get("native_max_tcp_linear_velocity", cfg.planner.max_linear_velocity)
     cfg.planner.max_angular_velocity = values.get("native_max_tcp_angular_velocity", cfg.planner.max_angular_velocity)
@@ -128,7 +128,7 @@ def configure_native_driver(cfg, settings, tool=None, side=None, world_from_base
     ):
         if values.get("native_" + key) is not None:
             setattr(cfg.planner, key, values["native_" + key])
-    for key in ("check_robot_safety", "max_contact_wrench", "max_start_joint_speed"):
+    for key in ("check_robot_safety", "max_contact_wrench", "max_start_joint_speed", "sync_servo_steps"):
         if values.get("native_" + key) is not None:
             setattr(cfg, key, values["native_" + key])
     contact = contact_monitor_config(values, side, world_from_base)
@@ -168,6 +168,7 @@ def describe_config(cfg):
                 "planner_timeout",
                 "command_timeout_ms",
                 "sender_rt_priority",
+                "sync_servo_steps",
                 "max_consecutive_write_failures",
             )
         },

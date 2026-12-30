@@ -101,7 +101,14 @@ class MotionLimiter {
       }
       // update() already advances the sent finite-difference history. Repeating
       // that bookkeeping against the just-written sample would erase velocity.
-      return track(target,tv,ta);
+      try {
+        return track(target,tv,ta);
+      } catch(const std::exception &e) {
+        std::ostringstream message;
+        message<<e.what()<<"; sender gate position_ok="<<position_ok<<" velocity_ok="<<velocity_ok
+               <<" derivatives_ok="<<derivatives_ok<<" segment_ok="<<segment_ok<<" stop_ok="<<stop_ok;
+        throw std::runtime_error(message.str());
+      }
     }
     input_.current_position=target; input_.current_velocity=velocity; input_.current_acceleration=acceleration;
     finished_=true;
@@ -210,12 +217,13 @@ class MotionLimiter {
     }
     if(static_cast<int>(result)<0) {
       std::ostringstream message;
+      message.precision(std::numeric_limits<double>::max_digits10);
       message<<"Jerk-limited trajectory infeasible (Ruckig "<<static_cast<int>(result)<<", "
              <<(input_.control_interface==ruckig::ControlInterface::Velocity?"velocity":"position")<<" interface)";
       for(int i=0;i<6;++i)
         message<<"; J"<<i+1<<" p="<<input_.current_position[i]<<" v="<<input_.current_velocity[i]
                <<" a="<<input_.current_acceleration[i]<<" -> p="<<input_.target_position[i]
-               <<" v="<<input_.target_velocity[i];
+               <<" v="<<input_.target_velocity[i]<<" a="<<input_.target_acceleration[i];
       throw std::runtime_error(message.str());
     }
     // Ruckig community edition does not enforce position limits. Validate the
@@ -247,6 +255,14 @@ class MotionLimiter {
   PinkArmVector velocity() const { return input_.current_velocity; }
   PinkArmVector acceleration() const { return input_.current_acceleration; }
   bool finished() const { return finished_; }
+  // Passing a moving planner sample completes gate(), not the motion.
+  bool stopped() const {
+    if(!finished_) return false;
+    for(int i=0;i<6;++i)
+      if(std::abs(input_.current_velocity[i])>kTinyVelocity ||
+         std::abs(input_.current_acceleration[i])>kTinyAcceleration) return false;
+    return true;
+  }
  private:
   bool segmentSafe(const PinkArmVector &from,const PinkArmVector &to) const {
     PinkArmVector lo{},hi{};

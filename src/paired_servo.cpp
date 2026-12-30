@@ -30,7 +30,7 @@ void PairedServo::tick(const StepFilter &filter) {
   std::array<std::unique_lock<std::mutex>, 2> locks;
   std::array<NativeDriver::Target, 2> targets;
   std::array<JointStep, 2> steps;
-  const double period = drivers_[0]->config_.servoj_time;
+  const double period = drivers_[0]->planner_.config().period;
   try {
     for(std::size_t i=0; i<2; ++i) {
       auto &driver = *drivers_[i];
@@ -100,6 +100,7 @@ void PairedServo::tick(const StepFilter &filter) {
         // A reference queued while the filter ran belongs to the interrupted stream.
         if(!driver.target_.cancel) consumed_[i] = driver.target_.sequence;
         ++driver.status_.intercepted_steps;
+        driver.status_.last_seed_reason="paired_hold";
       }
       driver.publish(targets[i], now);
     }

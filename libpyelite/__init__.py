@@ -110,6 +110,11 @@ class EliteDriver:
     def submit_target(self, pose, duration=0.0):
         return self._native.submit(_pose(pose), float(duration))
 
+    def submit_clamped_target(self, pose):
+        """Return the sequence, accepted TCP matrix and clipping flag for this input."""
+        sequence, accepted, clipped = self._native.submit_clamped(_pose(pose))
+        return sequence, np.asarray(accepted).reshape(4, 4), clipped
+
     def check_error(self):
         error = self._native.status().error
         if error:

@@ -3,6 +3,7 @@
 #include "motion_limiter.hpp"
 #include "cartesian_smoother.hpp"
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace libpyelite {
@@ -35,6 +36,7 @@ struct PlannerConfig {
 };
 struct PlannerStatus {
   std::uint64_t sequence{0}, consumed_sequence{0}, ik_failures{0};
+  bool target_clamped{false};
   bool moving{false}, stale{false}, idle{true};
   double solve_time_s{0};
   PinkIKDiagnostics ik;
@@ -76,6 +78,11 @@ class Planner {
   void setReference(const PinkArmVector &q);
   PinkArmVector advance();
   void submit(const PinkPose &target, double arrival, std::uint64_t sequence, double duration = 0.0);
+  void submitClamped(const PinkPose &target, double arrival, std::uint64_t sequence);
+  // A newer streaming input superseded an unpublished IK step. Restart motion
+  // from feedback, retaining only the fresh input for this one jump comparison.
+  void submitAfterRollback(const PinkArmVector &feedback, const PinkPose &target,
+                           double arrival, std::uint64_t sequence, bool clamp=false);
   void submitJoints(const PinkArmVector &target, double arrival, std::uint64_t sequence);
   void cancel();
   PinkArmVector tick(double now);
@@ -92,6 +99,8 @@ class Planner {
   // target, or the FK of the joint target in joint mode.
   PinkPose goal() const { return joint_mode_ ? model_.forwardKinematics(0,joint_target_) : target_; }
  private:
+  void submitImpl(const PinkPose &target, double arrival, std::uint64_t sequence,
+                  double duration, bool rollback_reference, bool clamp);
   PinkIKModel model_;
   PlannerConfig config_;
   PinkArmVector q_{}, joint_target_{}, max_step_{};
@@ -109,6 +118,8 @@ class Planner {
   PinkPose pose_{kIdentityPose}, start_{kIdentityPose}, target_{kIdentityPose};
   double arrival_{-1}, start_time_{0}, duration_{0};
   double intercepted_arrival_{-1};
+  // Keep a sustained tracking glitch from advancing the limit every frame.
+  std::optional<PinkPose> clamp_anchor_;
   bool seeded_{false}, reset_{false}, joint_mode_{false}, first_tick_{false};
   PlannerStatus status_;
   std::unique_ptr<MotionLimiter> limiter_;
