@@ -14,10 +14,10 @@ namespace {
 using Clock=std::chrono::steady_clock;
 double now() { return std::chrono::duration<double>(Clock::now().time_since_epoch()).count(); }
 PlannerConfig plannerConfig(const DriverConfig &c) {
-  auto p=c.planner; p.period=c.servoj_time; return p;
+  auto p=c.planner; p.period=c.servoPeriod(); return p;
 }
 void waitTick(Clock::time_point &next,double period) {
-  next+=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(period));
+  next+=std::chrono::round<Clock::duration>(std::chrono::duration<double>(period));
   if(next<Clock::now()) next=Clock::now();
   std::this_thread::sleep_until(next);
 }
@@ -120,7 +120,7 @@ void NativeDriver::waitForStationarySeed(PinkArmVector &q, PinkArmVector &tcp) {
       } else {
         if (++failed_writes >= config_.max_consecutive_write_failures)
           throw std::runtime_error("Servo initialization idle keepalive failed");
-        next_idle = time + config_.servoj_time;
+        next_idle = time + planner_.config().period;
       }
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -190,6 +190,7 @@ void NativeDriver::stopServo() {
 }
 void NativeDriver::stopServoLocked() {
   running_=false;
+  accepted_.notify_all();
   command_handoff_.stop();
   if(planner_thread_.joinable()) planner_thread_.join();
   if(sender_thread_.joinable()) sender_thread_.join();
@@ -206,6 +207,7 @@ void NativeDriver::checkFeedbackSafety() {
 void NativeDriver::fail(const std::string &message) noexcept {
   std::lock_guard<std::mutex> lock(mutex_);
   status_.error=message; status_.reset_active=false; running_=false;
+  accepted_.notify_all();
   command_handoff_.stop();
 }
 NativeStatus NativeDriver::status() const {
@@ -215,20 +217,43 @@ NativeStatus NativeDriver::status() const {
 void NativeDriver::cancel() {
   std::lock_guard<std::mutex> lock(mutex_);
   target_=Target{}; target_.sequence=++generation_; target_.cancel=true;
-  // In station mode cancellation must be planned and collision checked before
-  // the sender sees it. Mutating the published sample's idle flag here would
-  // skip its last step or independently brake outside the station guard.
-  if(!external_planning_) status_.planner.idle=true;
+  accepted_.notify_all();
+  // Only the planner can publish idle, after braking. Changing the last
+  // sample here could send writeIdle in the middle of a moving trajectory.
   status_.reset_active=false;
 }
 std::uint64_t NativeDriver::submit(const PinkPose &pose,double duration) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  return queueCartesian(pose,duration,false);
+}
+std::tuple<std::uint64_t,PinkPose,bool> NativeDriver::submitClamped(const PinkPose &pose) {
+  std::unique_lock<std::mutex> lock(mutex_);
+  if(external_planning_) throw std::logic_error("Clamping is unavailable for paired collision holds");
+  const auto seq=queueCartesian(pose,0,true);
+  // Release the mailbox mutex while the planner accepts this frame. The
+  // adapter uses the applied target for partial commands and diagnostics.
+  if(!accepted_.wait_for(lock,std::chrono::duration<double>(config_.planner_timeout),[&] {
+       return !running_ || accepted_sequence_==seq || target_.sequence!=seq;
+     })) {
+    running_=false;
+    status_.error="Native planner target acceptance deadline exceeded";
+    command_handoff_.stop();
+    throw std::runtime_error(status_.error);
+  }
+  if(!running_) throw std::runtime_error("Native servo stopped during submission: "+status_.error);
+  if(accepted_sequence_!=seq) throw std::runtime_error("Cartesian target superseded before acceptance");
+  return {seq,accepted_pose_,accepted_clamped_};
+}
+std::uint64_t NativeDriver::queueCartesian(const PinkPose &pose,double duration,bool clamp) {
   if(!validPose(pose)||!std::isfinite(duration)||duration<0)
     throw std::invalid_argument("Expected finite base-frame SE(3) and nonnegative duration");
-  std::lock_guard<std::mutex> lock(mutex_);
   if(!running_) throw std::runtime_error("Native servo is not running: "+status_.error);
   if(status_.reset_active) throw std::logic_error("Reset owns the planner until completion or cancellation");
+  const auto stream_start=target_.stream_start;
   target_=Target{}; target_.pose=pose; target_.duration=duration; target_.arrival=now();
   target_.sequence=++generation_; status_.reset_active=duration>0;
+  target_.clamp=clamp;
+  if(duration==0) target_.stream_start=stream_start?stream_start:target_.sequence;
   return generation_;
 }
 std::uint64_t NativeDriver::submitJoints(const PinkArmVector &q, std::optional<std::uint64_t> expected_interceptions) {
@@ -242,15 +267,40 @@ std::uint64_t NativeDriver::submitJoints(const PinkArmVector &q, std::optional<s
   target_=Target{}; target_.q=q; target_.joint=true; target_.arrival=now();
   target_.sequence=++generation_; return generation_;
 }
-void NativeDriver::consumeTarget(std::uint64_t &consumed,Target &target) {
-  { std::lock_guard<std::mutex> lock(mutex_); target=target_; }
-  if(target.sequence<=consumed) return;
-  // After idle/stale/cancel, re-anchor to measured q rather than a stale command.
-  if(!external_planning_ && planner_.status().idle) planner_.seed(rtsi_->getActualJointPositions());
-  if(target.cancel) planner_.cancel();
-  else if(target.joint) planner_.submitJoints(target.q,target.arrival,target.sequence);
-  else planner_.submit(target.pose,target.arrival,target.sequence,target.duration);
+void NativeDriver::consumeTarget(std::uint64_t &consumed,Target &target,bool rollback) {
+  const auto ps=planner_.status();
+  const bool reseed=rollback || (!external_planning_ && ps.idle);
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    target=target_;
+    if(target.sequence<=consumed) return;
+    if(reseed && !target.cancel) status_.last_seed_reason=rollback?"rollback":(ps.stale?"stale":"idle");
+  }
+  if(target.cancel) {
+    // A release can arrive mid-IK. Restore the published state, including
+    // derivatives, instead of assuming the arm stopped at measured feedback.
+    if(rollback) {
+      const auto previous=status();
+      if(previous.planner.idle) planner_.seed(previous.commanded_q);
+      else planner_.reanchor(previous.commanded_q,previous.planner.joint_velocity,previous.planner.joint_acceleration);
+    }
+    planner_.cancel();
+  } else if(rollback && target.stream_start && target.stream_start<=consumed && ps.sequence==consumed) {
+    planner_.submitAfterRollback(rtsi_->getActualJointPositions(),target.pose,target.arrival,target.sequence,target.clamp);
+  } else {
+    if(reseed) planner_.seed(rtsi_->getActualJointPositions());
+    if(target.joint) planner_.submitJoints(target.q,target.arrival,target.sequence);
+    else if(target.clamp) planner_.submitClamped(target.pose,target.arrival,target.sequence);
+    else planner_.submit(target.pose,target.arrival,target.sequence,target.duration);
+  }
   consumed=target.sequence;
+  if(target.clamp) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    accepted_sequence_=consumed;
+    accepted_pose_=planner_.goal();
+    accepted_clamped_=planner_.status().target_clamped;
+    accepted_.notify_all();
+  }
 }
 void NativeDriver::publish(const Target &target,double begin) {
   auto q=planner_.q(); auto ps=planner_.status(); auto pose=planner_.pose();
@@ -261,45 +311,53 @@ void NativeDriver::publish(const Target &target,double begin) {
   status_.command_sequence=command_handoff_.publish();
   status_.reset_active=target.sequence==target_.sequence && target.duration>0 && ps.moving;
   command_time_=now();
-  if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
+  if(now()-begin>planner_.config().period) ++status_.planner_overruns;
 }
 void NativeDriver::planLoop() noexcept {
-  std::uint64_t consumed=0;
+  auto next=Clock::now(); std::uint64_t consumed=0;
+  const double period=planner_.config().period;
+  const auto timeout=std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(config_.planner_timeout));
+  bool rollback=false;
   try {
     while(running_) {
-      // Pace the planner 1:1 with the RT sender via command_handoff_ so the
-      // sender never reads a repeated sample due to SCHED_OTHER/SCHED_FIFO
-      // clock-phase drift (which would trip sender_limiter's acceleration gate
-      // and cause brief mid-move braking pauses).
-      const auto timeout=std::chrono::duration_cast<Clock::duration>(
-          std::chrono::duration<double>(config_.planner_timeout));
-      if(!command_handoff_.waitFor(timeout,&running_)) {
-        if(running_) throw std::runtime_error("Sender acknowledgement timed out");
-        break;
+      // The sender owns the period. Never advance past a sample that it has
+      // not written. Only the upstream user target mailbox is latest-wins.
+      if(config_.sync_servo_steps && !command_handoff_.waitFor(timeout,&running_)) {
+        if(!running_) return;
+        throw std::runtime_error("Native sender acknowledgement deadline exceeded");
       }
-      const double begin=now();
-      Target target;
-      consumeTarget(consumed,target);
+      const double begin=now(); Target target;
+      consumeTarget(consumed,target,rollback);
       auto q=planner_.tick(begin); auto ps=planner_.status(); auto pose=planner_.pose();
-      bool cancelled_mid_tick=false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        // Only a cancel arriving mid-tick suppresses
-        // publishing this step; a normal streaming retarget is consumed on the
-        // next period without reseeding and zeroing planner velocity/acceleration.
-        if(target_.cancel && !target.cancel) {
-          cancelled_mid_tick=true;
-        } else {
+        // A fresh VR frame can land in the middle of IK. Finish the already
+        // limited step and consume the latest target next tick, retaining the
+        // planned pose, velocity and acceleration. A cancel, joint command or
+        // timed reset breaks stream_start even if overwritten in the mailbox.
+        const bool superseded=target.sequence!=target_.sequence;
+        const bool defer=superseded && target.stream_start && target.stream_start==target_.stream_start &&
+            !ps.idle && !ps.stale && !ps.braking && target_.arrival>=target.arrival &&
+            now()-target.arrival<=planner_.config().stale_timeout;
+        rollback=superseded && !defer;
+        if(!rollback) {
+          if(defer) ++status_.deferred_retargets;
           status_.planner=ps; status_.commanded_q=q; status_.commanded_pose=pose;
-          status_.command_sequence=command_handoff_.publish();
-          status_.reset_active=target.sequence==target_.sequence && target.duration>0 && ps.moving;
+          if(config_.sync_servo_steps) status_.command_sequence=command_handoff_.publish();
+          else ++status_.command_sequence;
+          status_.reset_active=target.duration>0 && ps.moving;
           command_time_=now();
+        } else {
+          // The mailbox already has a newer sequence. Discard this output
+          // and restore state before the next submit or cancellation.
+          ++status_.rollbacks;
+          status_.last_rollback_sequence=target.sequence;
         }
-        if(now()-begin>config_.servoj_time) ++status_.planner_overruns;
+        if(now()-begin>period) ++status_.planner_overruns;
       }
-      if(cancelled_mid_tick) continue;
+      if(!config_.sync_servo_steps) waitTick(next,period);
     }
-  } catch(const std::exception &e) { fail(e.what()); }
+  } catch(const std::exception &e) { if(running_) fail(e.what()); }
   catch(...) { fail("Unknown native planner failure"); }
 }
 void NativeDriver::sendLoop() noexcept {
@@ -307,8 +365,12 @@ void NativeDriver::sendLoop() noexcept {
   { std::lock_guard<std::mutex> lock(mutex_); last_sent=status_.commanded_q; }
   auto next=Clock::now(); double last_stamp=rtsi_->getTimestamp(),fresh=now();
   int failed_writes=0;
+  const double period=planner_.config().period;
   const auto velocity=planner_.model().velocityLimits();
   auto sender_limiter=planner_.makeMotionLimiter(last_sent);
+  const bool sync=!external_planning_ && config_.sync_servo_steps;
+  std::optional<PinkArmVector> retry;
+  std::uint64_t skipped=0,repeated=0,replanned=0;
   const auto lower=planner_.model().lowerLimits(),upper=planner_.model().upperLimits();
   // Diagnostics: a stale-feedback trip is either the controller's RTSI stream
   // pausing or this thread itself being held up (it only sees new stamps when it runs).
@@ -337,22 +399,23 @@ void NativeDriver::sendLoop() noexcept {
           throw std::runtime_error("Measured joints outside CS66 model bounds");
       if(contact_) {
         if(rebias_contact_.exchange(false)) contact_->rebias();
-        contact_->update(config_.servoj_time,measured,rtsi_->getActualJointVelocity(),rtsi_->getActualJointTorques());
+        contact_->update(period,measured,rtsi_->getActualJointVelocity(),rtsi_->getActualJointTorques());
         { std::lock_guard<std::mutex> lock(mutex_); status_.contact=contact_->status(); }
         if(!contact_->status().collision.empty())
           throw std::runtime_error("Joint-current contact stop: "+contact_->status().collision);
       }
       NativeStatus s; double updated;
       { std::lock_guard<std::mutex> lock(mutex_); s=status_; updated=command_time_; }
-      // A producer waiting for this write is not a stalled planner. Its handoff
-      // watchdog monitors sender progress; normal planner deadlines resume as
-      // soon as this sample is delivered.
-      const bool sample_pending=s.command_sequence!=s.sent_sequence;
-      if(!sample_pending && now()-updated>config_.planner_timeout)
+      if(!running_) break;
+      // Preserve the station and idle startup retry budgets. An independent
+      // moving command must not be replayed after its deadline on recovery.
+      const bool pending=(external_planning_ || sync) && s.command_sequence!=s.sent_sequence;
+      if((!pending || (sync && !s.planner.idle)) && now()-updated>config_.planner_timeout)
         throw std::runtime_error("Native planner deadline exceeded");
       bool ok;
-      // Deliver the final station braking sample before switching to writeIdle.
-      if(!external_planning_ && s.planner.idle && (!sender_limiter || sender_limiter->finished())) {
+      // A limiter can have passed a moving sample just before planner idle.
+      // Finish its brake before switching to writeIdle.
+      if(!external_planning_ && !retry && s.planner.idle && (!sender_limiter || sender_limiter->stopped())) {
         const double write_begin=now();
         ok=driver_->writeIdle(config_.command_timeout_ms);
         last_write=now()-write_begin;
@@ -362,12 +425,32 @@ void NativeDriver::sendLoop() noexcept {
         auto q=s.commanded_q;
         // The planner output is already limited; the sender only steps in when a
         // planner sample was skipped or repeated, and brakes once the planner is idle.
-        if(sender_limiter) {
-          if(s.planner.idle && !external_planning_) q=sender_limiter->step(q,true);
-          else q=sender_limiter->gate(q,s.planner.joint_velocity,s.planner.joint_acceleration,external_planning_);
+        // A failed write still owns its slot. Resend the exact limited
+        // sample without advancing the limiter a second time.
+        if(retry) q=*retry;
+        else if(sender_limiter) {
+          if(!s.planner.idle && !failed_writes) {
+            if(s.command_sequence==s.sent_sequence) ++repeated;
+            else if(s.command_sequence>s.sent_sequence+1) skipped+=s.command_sequence-s.sent_sequence-1;
+          }
+          try {
+            if(s.planner.idle && !external_planning_) q=sender_limiter->step(q,true);
+            else {
+              q=sender_limiter->gate(q,s.planner.joint_velocity,s.planner.joint_acceleration,external_planning_);
+              if(!sender_limiter->passed()) ++replanned;
+            }
+          } catch(const std::exception &e) {
+            throw std::runtime_error(std::string(e.what())+"; sender arm="+config_.planner.arm_name+
+                " target_sequence="+std::to_string(s.planner.sequence)+
+                " command_sequence="+std::to_string(s.command_sequence)+
+                " last_sent_sequence="+std::to_string(s.sent_sequence)+
+                " skipped="+std::to_string(skipped)+" repeated="+std::to_string(repeated)+
+                " prior_replans="+std::to_string(replanned)+
+                " gap_ms="+std::to_string(gap*1000)+" failed_writes="+std::to_string(failed_writes));
+          }
         }
         else if(!external_planning_) for(int i=0;i<6;++i) {
-          double step=velocity[i]*config_.planner.velocity_scale*config_.servoj_time;
+          double step=velocity[i]*config_.planner.velocity_scale*period;
           q[i]=last_sent[i]+std::clamp(q[i]-last_sent[i],-step,step);
         }
         if(config_.planner.preserve_configuration) {
@@ -381,7 +464,9 @@ void NativeDriver::sendLoop() noexcept {
         const double write_begin=now();
         ok=driver_->writeServoj(q,config_.command_timeout_ms,false);
         last_write=now()-write_begin;
+        if(sync && pending && !ok) retry=q;
         if(ok) {
+          retry.reset();
           last_sent=q;
           std::lock_guard<std::mutex> lock(mutex_);
           status_.sent_q=q;
@@ -391,18 +476,18 @@ void NativeDriver::sendLoop() noexcept {
           }
         }
       }
-      {
+      if(ok || pending) {
         std::lock_guard<std::mutex> lock(mutex_);
         if(ok) status_.sent_sequence=s.command_sequence;
-        if(sample_pending) command_time_=now();
+        if(pending && (ok || external_planning_ || s.planner.idle)) command_time_=now();
       }
-      command_handoff_.completeAttempt(s.command_sequence,ok);
-      // A failed period leaves last_sent unchanged, so the next one re-steps from it.
+      if(external_planning_ || sync) command_handoff_.completeAttempt(s.command_sequence,ok);
+      // A failed period leaves last_sent unchanged.
       failed_writes=ok?0:failed_writes+1;
       if(failed_writes>=config_.max_consecutive_write_failures)
         throw std::runtime_error("Elite reverse socket write failed "+std::to_string(failed_writes)+
           " consecutive periods");
-      waitTick(next,config_.servoj_time);
+      waitTick(next,period);
     }
   } catch(const std::exception &e) { fail(e.what()); }
   catch(...) { fail("Unknown native sender failure"); }

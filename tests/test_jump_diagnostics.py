@@ -49,7 +49,7 @@ class JumpDiagnosticTests(unittest.TestCase):
         self.assertIsNotNone(match, message)
         self.assertAlmostEqual(float(match[1]), translation)
         self.assertAlmostEqual(float(match[2]), rotation)
-        self.assertEqual(match[3].split(", "), ["native_max_target_" + item + "_jump" for item in exceeded])
+        self.assertEqual(match[3], ", ".join("native_max_target_" + item + "_jump" for item in exceeded))
 
     def test_translation_rotation_and_combined_rejections(self):
         for distance, angle, exceeded in (
@@ -107,6 +107,63 @@ class JumpDiagnosticTests(unittest.TestCase):
         p.submit(target_from(p).ravel(), 0.044, 11)
         self.assertEqual(p.status().sequence, 11)
 
+    def test_retarget_after_rollback_checks_stream_but_restarts_from_feedback(self):
+        p = planner()
+        p.submit(target_from(p, 0.03, 0.24).ravel(), 0.0, 2645)
+        p.submit(target_from(p, 0.05465, 0.4765).ravel(), 0.033, 2646)
+        # 5.93 mm / 1.48 deg input step, 60.58 mm / 28.78 deg from feedback.
+        target = target_from(p, 0.06058, 0.502366)
+        p.tick(0.033)
+        self.assertFalse(np.array_equal(p.q(), LEFT))
+        p.submit_after_rollback(LEFT, target.ravel(), 0.067, 2647)
+        self.assertEqual(p.status().sequence, 2647)
+        np.testing.assert_array_equal(p.q(), LEFT)
+        np.testing.assert_allclose(p.goal, target.ravel())
+        first = np.reshape(p.tick(0.067), 6)
+        self.assertLess(np.max(np.abs(first - LEFT)), 0.02)
+
+    def test_real_jump_still_rejected_after_rollback(self):
+        for distance, turn in ((0.15, 0.0), (0, 0.55)):
+            p = planner()
+            p.submit(target_from(p, 0.02, 0.2).ravel(), 1.0, 1)
+            with self.assertRaisesRegex(ValueError, "previous_reference=previous_target") as caught:
+                p.submit_after_rollback(LEFT, target_from(p, distance, turn).ravel(), 1.033, 2)
+            self.assertIn("rollback_reference=true", str(caught.exception))
+            self.assertEqual(p.status().sequence, 1)
+            np.testing.assert_array_equal(p.tick(1.04), LEFT)
+
+    def test_rollback_keeps_translation_continuity_and_accepts_grip_reanchor(self):
+        p = planner()
+        here = target_from(p)
+        p.submit(target_from(p, 0.095, 0.25).ravel(), 1.0, 1)
+        p.submit_after_rollback(LEFT, target_from(p, 0.12, 0.4).ravel(), 1.033, 2)
+        # Far from the last input but back on the measured pose.
+        p.submit_after_rollback(LEFT, here.ravel(), 1.067, 3)
+        np.testing.assert_array_equal(p.tick(1.068), LEFT)
+
+    def test_rollback_after_joint_motion_requires_proximity_to_feedback(self):
+        p = planner()
+        p.submit_joints(LEFT, 1.0, 1)
+        with self.assertRaisesRegex(ValueError, "previous_reference=planned_pose"):
+            p.submit_after_rollback(LEFT, target_from(p, rotation=0.4).ravel(), 1.033, 2)
+
+    def test_rollback_cannot_resume_interrupted_or_expired_input(self):
+        for end in ("cancel", "stale", "backwards", "seed", "intercept", "reset"):
+            with self.subTest(end=end):
+                p = planner()
+                p.submit(target_from(p, rotation=0.28).ravel(), 1.0, 1, 3.0 if end == "reset" else 0.0)
+                if end == "cancel":
+                    p.cancel()
+                elif end == "seed":
+                    p.seed(LEFT)
+                elif end == "intercept":
+                    p.intercept(LEFT)
+                arrival = {"stale": 1.6, "backwards": 0.99}.get(end, 1.033)
+                with self.assertRaisesRegex(ValueError, "previous_reference=planned_pose") as caught:
+                    p.submit_after_rollback(LEFT, target_from(p, rotation=0.31).ravel(), arrival, 2)
+                self.assertIn("rollback_reference=false", str(caught.exception))
+                self.check_reference(str(caught.exception), "last_accepted_target", 0, 0.03, [])
+
     def test_paired_hold_accepts_a_continuous_stream_without_replaying_blocked_motion(self):
         p = planner()
         p.submit(target_from(p, 0.095).ravel(), 1.0, 271)
@@ -130,6 +187,54 @@ class JumpDiagnosticTests(unittest.TestCase):
         for tick in range(60):
             p.tick(1.10 + tick * 0.004)
         np.testing.assert_allclose(np.reshape(p.pose(), (4, 4))[:3, 3], retreat[:3, 3], atol=0.002)
+
+    def test_clamp_uses_shortest_arc_and_common_fraction(self):
+        for distance, angle, fraction in (
+            (0.02, 0.2, 1.0), (0.2, 0.2, 0.5), (0.1, 0.6, 0.5), (0.2, 0.9, 1 / 3),
+            (0.0, 2 * np.pi - 0.6, 0.5),
+        ):
+            with self.subTest(distance=distance, angle=angle):
+                p = planner()
+                requested = target_from(p, distance, angle).ravel()
+                p.submit_clamped(requested, 1.0, 1)
+                self.assertEqual(p.status().target_clamped, fraction < 1)
+                np.testing.assert_allclose(p.goal, _native.interpolate_pose(p.pose(), requested, fraction), atol=1e-9)
+
+    def test_repeated_bad_sample_does_not_walk_the_target_or_replay_after_recovery(self):
+        p = planner()
+        here = np.array(p.pose())
+        bad = target_from(p, 0.14, 0.42).ravel()
+        p.submit_clamped(bad, 0, 1)
+        limit = np.array(p.goal)
+        for frame in range(1, 30):
+            for tick in range(8):
+                p.tick((8 * (frame - 1) + tick) * 0.004)
+            if frame == 6:
+                p.submit_after_rollback(p.q(), bad, 0.032 * frame, frame + 1, True)
+            else:
+                p.submit_clamped(bad, 0.032 * frame, frame + 1)
+            self.assertTrue(p.status().target_clamped)
+            np.testing.assert_allclose(p.goal, limit, atol=1e-9)
+        self.assertGreater(np.linalg.norm(np.array(p.pose()) - here), 0.01)
+        p.submit_clamped(here, 0.96, 31)
+        self.assertFalse(p.status().target_clamped)
+        np.testing.assert_allclose(p.goal, here)
+
+    def test_clamp_does_not_change_continuous_stream_or_suppress_invalid_pose(self):
+        p = planner()
+        for k in range(1, 6):
+            target = target_from(p, k * 0.05, k * 0.12).ravel()
+            p.submit_clamped(target, k * 0.033, k)
+            self.assertFalse(p.status().target_clamped)
+            np.testing.assert_array_equal(p.goal, target)
+        target[0] = np.nan
+        with self.assertRaisesRegex(ValueError, "Invalid Cartesian"):
+            p.submit_clamped(target, 0.2, 6)
+        self.assertEqual(p.status().sequence, 5)
+        with self.assertRaisesRegex(ValueError, "Joint target jump rejected"):
+            config = PlannerConfig()
+            config.max_target_joint_jump = 0.1
+            planner(config).submit_joints(LEFT + 0.15, 1.0, 1)
 
     def test_intercepted_reference_expires_and_never_survives_cancel_or_reseed(self):
         for end in ("stale", "cancel", "seed"):

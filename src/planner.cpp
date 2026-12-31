@@ -187,6 +187,8 @@ void Planner::hold(const PinkArmVector &q, double now) {
 }
 void Planner::cancel() {
   intercepted_arrival_ = -1;
+  clamp_anchor_.reset();
+  status_.target_clamped=false;
   // A Cartesian-smoothed motion brakes along its own TCP path; joint braking
   // would bend it. Joint-mode motions and the unsmoothed path brake per joint.
   cartesian_stop_=smoother_ && !joint_mode_ && status_.moving && !stopping_;
@@ -200,6 +202,24 @@ void Planner::cancel() {
   status_.consumed_sequence=status_.sequence; arrival_=-1; reset_=false;
 }
 void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,double duration) {
+  submitImpl(target,arrival,seq,duration,false,false);
+}
+void Planner::submitClamped(const PinkPose &target,double arrival,std::uint64_t seq) {
+  submitImpl(target,arrival,seq,0,false,true);
+}
+void Planner::submitAfterRollback(const PinkArmVector &feedback,const PinkPose &target,
+                                  double arrival,std::uint64_t seq,bool clamp) {
+  const bool fresh = !joint_mode_ && !reset_ && arrival_>=0 && arrival>=arrival_ &&
+                     arrival-arrival_<=config_.stale_timeout && intercepted_arrival_<0;
+  // seed clears arrival, dynamics and motion ownership but leaves target_ and
+  // sequence intact. Never restore arrival_: the old motion must not resume.
+  const auto anchor=clamp_anchor_;
+  seed(feedback);
+  if(fresh && clamp) clamp_anchor_=anchor;
+  submitImpl(target,arrival,seq,0,fresh,clamp);
+}
+void Planner::submitImpl(const PinkPose &target,double arrival,std::uint64_t seq,double duration,
+                         bool rollback_reference,bool clamp) {
   if(!seeded_) throw std::logic_error("Planner must be feedback-seeded");
   if(!validPose(target)||!std::isfinite(arrival)||!std::isfinite(duration)||duration<0)
     throw std::invalid_argument("Invalid Cartesian target or time");
@@ -207,7 +227,7 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
   // Reject a target that jumps away from the previous target AND from where the
   // arm is: a jump back onto the arm (teleop re-anchoring to the measured TCP
   // after a collision hold left the old target behind the obstacle) is harmless.
-  const auto requested=matrix(target);
+  auto requested=matrix(target);
   const auto jumps=[&](const PinkPose &reference) {
     const auto from=matrix(reference);
     return (config_.max_target_translation_jump>0 &&
@@ -217,7 +237,7 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
   };
   const bool fresh_intercept = intercepted_arrival_ >= 0 && arrival >= intercepted_arrival_ &&
       arrival - intercepted_arrival_ <= config_.stale_timeout;
-  bool previous_target = arrival_ >= 0;
+  bool previous_target = rollback_reference || arrival_ >= 0;
   if(intercepted_arrival_ >= 0) {
     // Only translation lag is recoverable. Preserve the held-pose rotation
     // check on the first input after each interception.
@@ -226,7 +246,31 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
             Eigen::Quaterniond(requested.block<3,3>(0,0))) <= config_.max_target_rotation_jump);
   }
   const auto &previous = previous_target ? target_ : pose_;
-  if(duration==0 && jumps(previous) && jumps(pose_)) {
+  bool jump=duration==0 && jumps(previous) && jumps(pose_);
+  bool clipped=false;
+  if(clamp && (jump || (clamp_anchor_ && jumps(*clamp_anchor_)))) {
+    // Scale translation and shortest-arc rotation together. Anchor the whole
+    // excursion to its first planned pose, even when VR repeats a bad sample.
+    if(!clamp_anchor_) clamp_anchor_=pose_;
+    const auto project=[&](const PinkPose &anchor) {
+      const auto delta=CartesianSmoother::difference(anchor,array(requested));
+      double fraction=1;
+      const auto limit=[&](double size,double cap) {
+        if(!std::isfinite(size)) throw std::invalid_argument("Invalid Cartesian target delta");
+        if(cap>0 && size>cap) fraction=std::min(fraction,cap/size);
+      };
+      limit(delta.head<3>().norm(),config_.max_target_translation_jump);
+      limit(delta.tail<3>().norm(),config_.max_target_rotation_jump);
+      // Stay just inside the strict guard after quaternion roundoff.
+      requested=matrix(interpolatePose(anchor,array(requested),fraction*(1-1e-10)));
+    };
+    project(*clamp_anchor_);
+    // A large direction reversal may span two radii of the fixed envelope.
+    if(jumps(previous) && jumps(pose_)) project(pose_);
+    clipped=true;
+    jump=jumps(previous) && jumps(pose_);
+  }
+  if(jump) {
     // Format only on rejection; keep the streaming checks and their short-circuit
     // behavior unchanged. Report both references: they can trip different limits.
     auto error=jumpError("Cartesian",config_,seq,status_.sequence);
@@ -250,8 +294,12 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
     };
     describe("previous",previous);
     describe("planned_pose",pose_);
+    if(!previous_target && status_.sequence && !joint_mode_) describe("last_accepted_target",target_);
+    error << "; rollback_reference=" << (rollback_reference?"true":"false");
     throw std::invalid_argument(error.str());
   }
+  if(!clipped) clamp_anchor_.reset();
+  status_.target_clamped=clipped;
   const bool resume=stopping_ || !status_.moving || joint_mode_;
   if(limiter_ && resume) { ref_q_=q_; ref_pose_=pose_; ref_velocity_.fill(0); }
   if(smoother_ && (resume || duration>0)) {
@@ -264,7 +312,10 @@ void Planner::submit(const PinkPose &target,double arrival,std::uint64_t seq,dou
   double interval=arrival_<0 ? config_.period : std::max(config_.period,arrival-arrival_);
   // A retarget continues from the reference, not from the (lagging) limited
   // output. With smoothing the waypoint stream itself stays continuous instead.
-  start_=continuing?goal_:(limiter_?ref_pose_:pose_); target_=target;
+  start_=continuing?goal_:(limiter_?ref_pose_:pose_); target_=array(requested);
+  // Re-gripping during a brake starts a new stream. Its first feed-forward
+  // difference must not include the pre-release interpolation waypoint.
+  if(!continuing && smoother_) goal_=start_;
   auto a=matrix(start_),b=matrix(target_);
   const double distance=(a.block<3,1>(0,3)-b.block<3,1>(0,3)).norm();
   if(!fresh_intercept || duration > 0 || interceptedTranslationGap() == 0) intercepted_arrival_ = -1;

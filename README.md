@@ -112,6 +112,69 @@ guard still requires **both** comparisons to exceed at least one enabled limit;
 timed resets still bypass this jump guard. Joint errors name every offending
 axis (`J1`..`J6`), its absolute delta, target and reference, and the effective limit.
 
+In independent servo mode a new target can arrive during IK. For a fresh
+retarget in the same active Cartesian stream, the driver publishes the current
+limited step and consumes the latest target on the next tick. This keeps the
+planned velocity and acceleration continuous. `NativeStatus.deferred_retargets`
+counts these mid-step updates. The new goal still goes through the normal jump
+guard. Cancellation, expired input, joint commands and timed resets interrupt
+this continuity and supersede unpublished work. Paired collision holds retain
+their separate rotation check.
+
+`NativeStatus.rollbacks` counts discarded steps in the current session.
+`last_rollback_sequence` identifies the superseded command and
+`last_seed_reason` identifies the most recent reseed. On rejection,
+`rollback_reference=true` means the previous target survived a rollback for
+the comparison. If the guard used the planned pose instead, any available
+`last_accepted_target` delta is diagnostic only.
+
+The independent bimanual recording adapter can opt in with
+`robot.clamp_cartesian_target_jumps: true`. Its `submit_clamped_target` call
+waits for the planner to accept the input (up to `planner_timeout`, with the
+Python GIL released) and returns the sequence, accepted TCP matrix and clamp
+flag. It does not wait for motion completion. The adapter returns the accepted
+goal in world coordinates for the RT recorder, including any jump clamp.
+Velocity and acceleration limits shape the path to that goal. The observation
+retains the measured pose sampled before submission.
+
+When both references would reject a Cartesian input, the planner interpolates
+from its current pose with a common fraction for translation and shortest-arc
+rotation. The first clamp fixes the reference for the excursion so repeated
+outliers cannot ratchet the goal forward. Bring the input back within the
+original bounds to resume unmodified tracking. The jump limits bound the goal.
+The existing motion limits still govern each servo step. The adapter warns
+with `TCP JUMP CLAMPED` at most once a second per arm and logs further clamps
+at debug level. Ordinary `submit_target`, joint commands, collision holds,
+invalid inputs and controller faults retain their existing error handling.
+
+With `robot.native_sync_servo_steps: true`, the independent planner waits for
+the sender to write its current sample before advancing another servo period.
+Each arm has its own slot. A successful socket write acknowledges the sample,
+without waiting for measured joint convergence. Operator targets still replace
+older pending targets. The sender runs on its own clock, keeps all motion and
+configuration checks, and retries a failed pending write with the same limited
+sample. Active samples expire at the planner deadline. Station mode already
+uses a paired handoff. Independent planning remains synchronized by default.
+Set `robot.native_sync_servo_steps: false` to run the two clocks independently.
+
+The vendor SDK stores `servoj_time` as a float. Both the native planner and
+sender use `EliteDriverConfig.servo_period`, rounded to the nearest nanosecond,
+so two 4 ms samples land on the 8 ms acceleration ramp boundary for a limit
+of 40 rad/s² and jerk of 5000 rad/s³. Solver errors preserve both endpoint
+accelerations, servo sample numbers and the gate's rejection reasons.
+
+For Elite BiPico4 with measured grip anchoring, releasing one grip cancels that
+arm's active goal and requests a limited stop. The other arm and both triggers
+remain independent. On release the adapter holds the last accepted goal,
+including any clamp, without resubmitting it to the servo. Pico4 supplies the
+initial and post-reset targets as before. Observations continue to follow measured
+TCP. Grip state is local to the live action object and is absent from dataset
+fields. Replay of the pose alone cannot reproduce a grip release. A new grip
+must acquire a valid measured anchor, so its first action can differ from the
+held label when the arm stopped short of the previous goal.
+This operator command is sampled at the teleoperation rate and has a nonzero
+stopping distance.
+
 `configure_native_driver(..., side="left"/"right")` sets `cfg.planner.arm_name`
 for diagnostics, using the side already supplied by the LeRobot adapter. Direct
 planner/driver callers can set `PlannerConfig.arm_name` themselves; an unset name

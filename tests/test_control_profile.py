@@ -17,6 +17,21 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 class ControlProfileTests(unittest.TestCase):
+    def test_independent_sender_acknowledgement_defaults_to_enabled(self):
+        assembly = Assembly("diagonal-07")
+        self.assertTrue(native_config({}, "left", assembly).sync_servo_steps)
+        for enabled in (False, True):
+            cfg = native_config({"native_sync_servo_steps": enabled}, "right", assembly)
+            self.assertEqual(cfg.sync_servo_steps, enabled)
+            self.assertEqual(describe_config(cfg)["safety"]["sync_servo_steps"], enabled)
+
+    def test_planner_uses_the_sender_timer_period(self):
+        assembly = Assembly("diagonal-07")
+        for dt in (0.004, 0.005, 0.008, 0.01):
+            cfg = native_config({"servoj_time": dt}, "right", assembly)
+            self.assertEqual(cfg.servo_period, dt)
+            self.assertEqual(cfg.planner.period, dt)
+
     def test_sender_priority_and_offline_probe(self):
         assembly = Assembly("diagonal-08")
         self.assertEqual(native_config({}, "left", assembly).sender_rt_priority, 40)

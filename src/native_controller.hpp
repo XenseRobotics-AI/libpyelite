@@ -6,19 +6,28 @@
 #include <Elite/EliteDriver.hpp>
 #include <Elite/RtsiIOInterface.hpp>
 #include <atomic>
+#include <cmath>
+#include <condition_variable>
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <tuple>
 
 namespace libpyelite {
 struct DriverConfig : ELITE::EliteDriverConfig {
   DriverConfig() { servoj_time=0.004; headless_mode=true; }
+  // The SDK stores seconds as float. At 4 ms, promoting it directly to
+  // double adds 0.19 ns per tick. Two ticks then pass the exact 8 ms jerk
+  // ramp and introduce a near-zero constant-acceleration segment in Ruckig.
+  // Use the same integer nanoseconds for planning and sender deadlines.
+  double servoPeriod() const { return std::round(static_cast<double>(servoj_time)*1e9)/1e9; }
   std::string model_path;
   PinkPose tool{kIdentityPose}; // tool0 <- configured TCP, m, row-major SE(3)
   PinkIKOptions ik;
   PlannerConfig planner;
   int command_timeout_ms{500};
   int sender_rt_priority{40};  // Linux SCHED_FIFO, 0 keeps inherited scheduling
+  bool sync_servo_steps{true}; // pace independent planning by successful sender writes
   // Reverse-socket writes fail transiently right after the external control
   // script comes up; fault only after this many consecutive failed periods.
   int max_consecutive_write_failures{1};
@@ -41,6 +50,8 @@ struct NativeStatus {
   bool reset_active{false};
   std::string error;
   std::uint64_t planner_overruns{0}, intercepted_steps{0};
+  std::uint64_t rollbacks{0}, last_rollback_sequence{0}, deferred_retargets{0};
+  const char *last_seed_reason{"startup"};
   SenderScheduling sender_scheduling;
   std::uint64_t command_sequence{0}, sent_sequence{0};
   PinkArmVector commanded_q{}, sent_q{}, sent_velocity{}, sent_acceleration{};
@@ -60,6 +71,8 @@ class NativeDriver {
   void stopControl(int timeout_ms);
   void cancel();
   std::uint64_t submit(const PinkPose &pose, double duration=0);
+  // Wait for input acceptance only, never for IK convergence or robot motion.
+  std::tuple<std::uint64_t,PinkPose,bool> submitClamped(const PinkPose &pose);
   std::uint64_t submitJoints(const PinkArmVector &q, std::optional<std::uint64_t> expected_interceptions = {});
   NativeStatus status() const;
   void moveJ(const PinkArmVector &q, double duration, int timeout_ms);
@@ -77,9 +90,13 @@ class NativeDriver {
     PinkArmVector q{};
     double arrival{0}, duration{0};
     std::uint64_t sequence{0};
-    bool joint{false}, cancel{false};
+    // Zero for cancel, joint and timed commands. Survives mailbox overwrites
+    // within a Cartesian stream, but never crosses one of those boundaries.
+    std::uint64_t stream_start{0};
+    bool joint{false}, cancel{false}, clamp{false};
   };
   void waitForStationarySeed(PinkArmVector &q, PinkArmVector &tcp);
+  std::uint64_t queueCartesian(const PinkPose &pose,double duration,bool clamp);
   void stopServoLocked();
   void planLoop() noexcept;
   void sendLoop() noexcept;
@@ -92,12 +109,16 @@ class NativeDriver {
   std::unique_ptr<ComplianceController> contact_;
   std::atomic<bool> running_{false}, rebias_contact_{false}, external_planning_{false};
   // Coordinated planning, called by PairedServo with lifecycle_mutex_ held.
-  void consumeTarget(std::uint64_t &consumed, Target &target);
+  void consumeTarget(std::uint64_t &consumed, Target &target, bool rollback=false);
   void publish(const Target &target, double begin);
   std::thread planner_thread_, sender_thread_;
   mutable std::mutex mutex_;
   std::mutex lifecycle_mutex_;
   Target target_;
+  std::condition_variable accepted_;
+  std::uint64_t accepted_sequence_{0};
+  PinkPose accepted_pose_{kIdentityPose};
+  bool accepted_clamped_{false};
   CommandHandoff command_handoff_;
   NativeStatus status_;
   double command_time_{0};
